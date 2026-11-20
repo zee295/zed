@@ -1873,8 +1873,14 @@ pub(crate) type ActionListener =
 /// Construct a new [`Div`] element
 #[track_caller]
 pub fn div() -> Div {
+    #[allow(unused_mut)]
+    let mut interactivity = InteractivityBox::new();
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    {
+        interactivity.source_location = Some(core::panic::Location::caller());
+    }
     Div {
-        interactivity: Interactivity::new(),
+        interactivity,
         children: SmallVec::default(),
         prepaint_listener: None,
         image_cache: None,
@@ -1882,9 +1888,55 @@ pub fn div() -> Div {
     }
 }
 
+/// Where a [`Div`]'s [`Interactivity`] lives. Divs built while a frame is drawn, which is
+/// nearly all of them, use the element arena so they don't each cost a heap allocation;
+/// the arena outlives every element built during the frame.
+enum InteractivityBox {
+    Arena(crate::ArenaBox<Interactivity>),
+    Heap(Box<Interactivity>),
+}
+
+impl InteractivityBox {
+    /// Builds the `Interactivity` in place, since moving one in would copy over a kilobyte.
+    #[inline]
+    fn new() -> Self {
+        if crate::window::draw_in_progress() {
+            Self::Arena(crate::window::with_element_arena(|arena| {
+                arena.alloc(Interactivity::default)
+            }))
+        } else {
+            Self::Heap(Box::default())
+        }
+    }
+}
+
+impl std::ops::Deref for InteractivityBox {
+    type Target = Interactivity;
+
+    #[inline]
+    fn deref(&self) -> &Interactivity {
+        match self {
+            Self::Arena(interactivity) => interactivity,
+            Self::Heap(interactivity) => interactivity,
+        }
+    }
+}
+
+impl std::ops::DerefMut for InteractivityBox {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Interactivity {
+        match self {
+            Self::Arena(interactivity) => interactivity,
+            Self::Heap(interactivity) => interactivity,
+        }
+    }
+}
+
 /// A [`Div`] element, the all-in-one element for building complex UIs in GPUI
 pub struct Div {
-    interactivity: Interactivity,
+    // Kept out of line because builder methods move the `Div` by value on every call,
+    // and `Interactivity` is over a kilobyte.
+    interactivity: InteractivityBox,
     children: SmallVec<[StackSafe<AnyElement>; 2]>,
     prepaint_listener: Option<Box<dyn Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static>>,
     image_cache: Option<Box<dyn ImageCacheProvider>>,
@@ -2172,14 +2224,6 @@ impl Element for Div {
                 },
             )
         });
-    }
-}
-
-impl IntoElement for Div {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -2478,7 +2522,9 @@ impl Interactivity {
 
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, &style, window, cx);
-                            let result = f(&style, scroll_offset, hitbox, window, cx);
+                            let result = window.with_element_opacity(style.opacity, |window| {
+                                f(&style, scroll_offset, hitbox, window, cx)
+                            });
                             (result, element_state)
                         },
                     )
@@ -4268,17 +4314,6 @@ where
     }
 }
 
-impl<E> IntoElement for Stateful<E>
-where
-    E: Element,
-{
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl<E> ParentElement for Stateful<E>
 where
     E: ParentElement,
@@ -4541,8 +4576,9 @@ impl ScrollHandle {
 mod tests {
     use super::*;
     use crate::{
-        AnyWindowHandle, AppContext as _, Context, GestureTuning, InputEvent, Keystroke,
-        MouseMoveEvent, TestAppContext, TouchEvent, TouchId, canvas, util::FluentBuilder as _,
+        AnyWindowHandle, AppContext as _, Context, GestureTuning, InputEvent, IntoElement,
+        Keystroke, MouseMoveEvent, TestAppContext, TouchEvent, TouchId, canvas,
+        util::FluentBuilder as _,
     };
     use std::{cell::Cell, rc::Weak};
 
@@ -4884,14 +4920,6 @@ mod tests {
     struct TooltipCaptureElement {
         child: AnyElement,
         captured_active_tooltip: CapturedActiveTooltip,
-    }
-
-    impl IntoElement for TooltipCaptureElement {
-        type Element = Self;
-
-        fn into_element(self) -> Self::Element {
-            self
-        }
     }
 
     impl Element for TooltipCaptureElement {

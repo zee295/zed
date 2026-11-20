@@ -10,6 +10,7 @@ name = "zed_web_workspace"
 path = "src/main.rs"
 
 [dependencies]
+github_releases.workspace = true
 # Core app shell
 gpui.workspace = true
 gpui_platform.workspace = true

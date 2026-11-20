@@ -14,7 +14,8 @@ anyhow.workspace = true
 base64.workspace = true
 clap = { workspace = true, features = ["env"] }
 futures.workspace = true
-http_client = { workspace = true, features = ["github-download"] }
+http_client.workspace = true
+github_releases.workspace = true
 reqwest_client.workspace = true
 rand = { workspace = true, features = ["thread_rng"] }
 reqwest.workspace = true

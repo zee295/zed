@@ -1099,7 +1099,7 @@ impl GitRepository for RemoteGitRepository {
     fn fetch(
         &self,
         fetch_options: FetchOptions,
-        _askpass: AskPassDelegate,
+        _askpass: Option<AskPassDelegate>,
         env: Arc<HashMap<String, String>>,
         _cx: AsyncApp,
     ) -> BoxFuture<'_, Result<RemoteCommandOutput>> {

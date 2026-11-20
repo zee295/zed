@@ -305,7 +305,7 @@ An unavailable server runtime should report its discovery error, not attempt
 to select a native download using the browser's empty OS identifier.
 
 Archive/raw-binary ACP installations must use the shared
-`http_client::github_download` WASM bridge and `Binary::download` on the host.
+`github_releases` WASM bridge and `Binary::download` on the host.
 Keep upstream digest verification, staging, extraction, and executable handling
 in the native implementation; do not reintroduce browser download stubs or
 agent-specific installers. Downloads run outside the RPC receive loop so agent

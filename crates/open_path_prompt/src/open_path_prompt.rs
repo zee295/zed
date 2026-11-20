@@ -7,7 +7,7 @@ use file_finder_settings::FileFinderSettings;
 use file_icons::FileIcons;
 use futures::channel::oneshot;
 use fuzzy::{CharBag, StringMatch, StringMatchCandidate};
-use gpui::{HighlightStyle, StyledText, Task};
+use gpui::{Action, HighlightStyle, StyledText, Task};
 use picker::{Picker, PickerDelegate};
 use project::{DirectoryItem, DirectoryLister};
 use settings::SettingsStore;
@@ -19,18 +19,19 @@ use std::{
         atomic::{self, AtomicBool},
     },
 };
-use ui::{Button, Context, LabelLike, ListItem, Window};
+use ui::{Button, Context, KeyBinding, LabelLike, ListItem, Window};
 use ui::{HighlightedLabel, ListItemSpacing, prelude::*};
 use util::{
-    ResultExt, maybe,
+    maybe,
     paths::{PathStyle, compare_paths},
 };
-use workspace::Workspace;
+use workspace::{OpenPathPromptMode, OpenPathPromptResult, Workspace};
 
 pub struct OpenPathPrompt;
 
 pub struct OpenPathDelegate {
-    tx: Option<oneshot::Sender<Option<Vec<PathBuf>>>>,
+    on_confirm: Option<Box<dyn FnOnce(Option<OpenPathPromptResult>)>>,
+    mode: OpenPathPromptMode,
     lister: DirectoryLister,
     selected_index: usize,
     directory_state: DirectoryState,
@@ -55,33 +56,15 @@ impl OpenPathDelegate {
         creating_path: bool,
         cx: &App,
     ) -> Self {
-        let path_style = lister.path_style(cx);
-        let sort_mode = cx
-            .try_global::<SettingsStore>()
-            .and_then(|store| store.merged_settings().project_panel.as_ref()?.sort_mode)
-            .unwrap_or_default();
-        Self {
-            tx: Some(tx),
+        Self::with_confirmation(
+            Box::new(move |result| {
+                tx.send(result.map(|result| result.paths)).ok();
+            }),
             lister,
-            selected_index: 0,
-            directory_state: DirectoryState::None {
-                create: creating_path,
-            },
-            string_matches: Vec::new(),
-            cancel_flag: Arc::new(AtomicBool::new(false)),
-            should_dismiss: true,
-            prompt_root: match path_style {
-                PathStyle::Unix => "/".to_string(),
-                PathStyle::Windows => "C:\\".to_string(),
-            },
-            path_style,
-            replace_prompt: Task::ready(()),
-            render_footer: Arc::new(|_, _| None),
-            hidden_entries: false,
-            directories_only: false,
-            can_select_directories: true,
-            sort_mode,
-        }
+            creating_path,
+            OpenPathPromptMode::SelectPath,
+            cx,
+        )
     }
 
     pub fn with_footer(
@@ -109,7 +92,12 @@ impl OpenPathDelegate {
         self
     }
 
-    fn confirm_directory(&mut self, query: &String, cx: &mut Context<Picker<Self>>) {
+    fn confirm_directory(
+        &mut self,
+        query: &String,
+        secondary: bool,
+        cx: &mut Context<Picker<Self>>,
+    ) {
         let (query_parent, query_name) = get_dir_and_suffix(query.clone(), self.path_style);
         let query_is_directory = match &self.directory_state {
             DirectoryState::List {
@@ -131,9 +119,20 @@ impl OpenPathDelegate {
             return;
         }
         let confirmed_path = PathBuf::from(self.lister.resolve_tilde(query, cx).as_ref());
-        if let Some(tx) = self.tx.take() {
-            tx.send(Some(vec![confirmed_path])).ok();
+        if let Some(on_confirm) = self.on_confirm.take() {
+            on_confirm(Some(OpenPathPromptResult {
+                paths: vec![confirmed_path],
+                open_in_new_window: self.open_in_new_window(secondary),
+            }));
             cx.emit(gpui::DismissEvent);
+        }
+    }
+
+    fn open_in_new_window(&self, secondary: bool) -> bool {
+        match self.mode {
+            OpenPathPromptMode::SelectPath => false,
+            OpenPathPromptMode::CurrentWindow => secondary,
+            OpenPathPromptMode::NewWindow => !secondary,
         }
     }
     fn get_entry(&self, selected_match_index: usize) -> Option<CandidateInfo> {
@@ -199,6 +198,105 @@ impl OpenPathDelegate {
         }
     }
 
+    fn for_open(
+        tx: oneshot::Sender<Option<OpenPathPromptResult>>,
+        lister: DirectoryLister,
+        mode: OpenPathPromptMode,
+        cx: &App,
+    ) -> Self {
+        let delegate = Self::with_confirmation(
+            Box::new(move |result| {
+                tx.send(result).ok();
+            }),
+            lister,
+            false,
+            mode,
+            cx,
+        );
+        if mode == OpenPathPromptMode::SelectPath {
+            return delegate;
+        }
+        delegate.with_footer(Arc::new(move |_, cx| {
+            let (primary_label, secondary_label) = if mode == OpenPathPromptMode::NewWindow {
+                ("New Window", "This Window")
+            } else {
+                ("This Window", "New Window")
+            };
+            Some(
+                h_flex()
+                    .flex_1()
+                    .p_1p5()
+                    .gap_1()
+                    .justify_end()
+                    .border_t_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(
+                        Button::new("open_secondary", secondary_label)
+                            .key_binding(KeyBinding::for_action(&menu::SecondaryConfirm, cx))
+                            .on_click(cx.listener(|picker, _, window, cx| {
+                                if picker.delegate.directories_only {
+                                    let query = picker.query(cx);
+                                    picker.delegate.confirm_directory(&query, true, cx);
+                                } else {
+                                    window
+                                        .dispatch_action(menu::SecondaryConfirm.boxed_clone(), cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("open_primary", primary_label)
+                            .key_binding(KeyBinding::for_action(&menu::Confirm, cx))
+                            .on_click(cx.listener(|picker, _, window, cx| {
+                                if picker.delegate.directories_only {
+                                    let query = picker.query(cx);
+                                    picker.delegate.confirm_directory(&query, false, cx);
+                                } else {
+                                    window.dispatch_action(menu::Confirm.boxed_clone(), cx);
+                                }
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        }))
+    }
+
+    fn with_confirmation(
+        on_confirm: Box<dyn FnOnce(Option<OpenPathPromptResult>)>,
+        lister: DirectoryLister,
+        creating_path: bool,
+        mode: OpenPathPromptMode,
+        cx: &App,
+    ) -> Self {
+        let path_style = lister.path_style(cx);
+        let sort_mode = cx
+            .try_global::<SettingsStore>()
+            .and_then(|store| store.merged_settings().project_panel.as_ref()?.sort_mode)
+            .unwrap_or_default();
+        Self {
+            on_confirm: Some(on_confirm),
+            mode,
+            lister,
+            selected_index: 0,
+            directory_state: DirectoryState::None {
+                create: creating_path,
+            },
+            string_matches: Vec::new(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            should_dismiss: true,
+            prompt_root: match path_style {
+                PathStyle::Unix => "/".to_string(),
+                PathStyle::Windows => "C:\\".to_string(),
+            },
+            path_style,
+            replace_prompt: Task::ready(()),
+            render_footer: Arc::new(|_, _| None),
+            hidden_entries: false,
+            directories_only: false,
+            can_select_directories: true,
+            sort_mode,
+        }
+    }
+
     fn current_dir(&self) -> &'static str {
         match self.path_style {
             PathStyle::Unix => "./",
@@ -243,21 +341,16 @@ impl OpenPathPrompt {
         _window: Option<&mut Window>,
         _: &mut Context<Workspace>,
     ) {
-        workspace.set_prompt_for_open_path(Box::new(|workspace, options, lister, window, cx| {
-            let (tx, rx) = futures::channel::oneshot::channel();
-            Self::prompt_for_open_path(
-                workspace,
-                lister,
-                false,
-                None,
-                options.directories && !options.files,
-                options.directories,
-                tx,
-                window,
-                cx,
-            );
-            rx
-        }));
+        workspace.set_prompt_for_open_path(Box::new(
+            |workspace, options, lister, mode, window, cx| {
+                let (tx, rx) = oneshot::channel();
+                let delegate = OpenPathDelegate::for_open(tx, lister, mode, cx)
+                    .directories_only(options.directories && !options.files)
+                    .can_select_directories(options.directories);
+                Self::prompt_for_path(workspace, delegate, None, window, cx);
+                rx
+            },
+        ));
     }
 
     pub fn register_new_path(
@@ -267,58 +360,30 @@ impl OpenPathPrompt {
     ) {
         workspace.set_prompt_for_new_path(Box::new(
             |workspace, lister, suggested_name, window, cx| {
-                let (tx, rx) = futures::channel::oneshot::channel();
-                Self::prompt_for_new_path(workspace, lister, suggested_name, tx, window, cx);
+                let (tx, rx) = oneshot::channel();
+                let delegate = OpenPathDelegate::new(tx, lister, true, cx);
+                Self::prompt_for_path(workspace, delegate, suggested_name, window, cx);
                 rx
             },
         ));
     }
 
-    fn prompt_for_open_path(
+    fn prompt_for_path(
         workspace: &mut Workspace,
-        lister: DirectoryLister,
-        creating_path: bool,
+        delegate: OpenPathDelegate,
         suggested_name: Option<String>,
-        directories_only: bool,
-        can_select_directories: bool,
-        tx: oneshot::Sender<Option<Vec<PathBuf>>>,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
         workspace.toggle_modal(window, cx, |window, cx| {
-            let delegate = OpenPathDelegate::new(tx, lister.clone(), creating_path, cx)
-                .show_hidden()
-                .directories_only(directories_only)
-                .can_select_directories(can_select_directories);
-            let picker = Picker::uniform_list(delegate, window, cx);
-            let mut query = lister.default_query(cx);
+            let mut query = delegate.lister.default_query(cx);
+            let picker = Picker::uniform_list(delegate.show_hidden(), window, cx);
             if let Some(suggested_name) = suggested_name {
                 query.push_str(&suggested_name);
             }
             picker.set_query(&query, window, cx);
             picker
         });
-    }
-
-    fn prompt_for_new_path(
-        workspace: &mut Workspace,
-        lister: DirectoryLister,
-        suggested_name: Option<String>,
-        tx: oneshot::Sender<Option<Vec<PathBuf>>>,
-        window: &mut Window,
-        cx: &mut Context<Workspace>,
-    ) {
-        Self::prompt_for_open_path(
-            workspace,
-            lister,
-            true,
-            suggested_name,
-            false,
-            false,
-            tx,
-            window,
-            cx,
-        );
     }
 }
 
@@ -767,10 +832,11 @@ impl PickerDelegate for OpenPathDelegate {
         ))
     }
 
-    fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+    fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         let Some(candidate) = self.get_entry(self.selected_index) else {
             return;
         };
+        let open_in_new_window = self.open_in_new_window(secondary);
 
         if self.directories_only {
             return;
@@ -783,20 +849,16 @@ impl PickerDelegate for OpenPathDelegate {
                     if parent_path == &self.prompt_root && candidate.path.string.is_empty() {
                         PathBuf::from(&self.prompt_root)
                     } else {
-                        let Some(confirmed_path) = self
-                            .path_style
-                            .join_path_preserving_components(
-                                Path::new(self.lister.resolve_tilde(parent_path, cx).as_ref()),
-                                &candidate.path.string,
-                            )
-                            .log_err()
-                        else {
-                            return;
-                        };
-                        confirmed_path
+                        self.path_style.normalize_separators(self.path_style.join(
+                            Path::new(self.lister.resolve_tilde(parent_path, cx).as_ref()),
+                            &candidate.path.string,
+                        ))
                     };
-                if let Some(tx) = self.tx.take() {
-                    tx.send(Some(vec![confirmed_path])).ok();
+                if let Some(on_confirm) = self.on_confirm.take() {
+                    on_confirm(Some(OpenPathPromptResult {
+                        paths: vec![confirmed_path],
+                        open_in_new_window,
+                    }));
                 }
             }
             DirectoryState::Create {
@@ -813,17 +875,8 @@ impl PickerDelegate for OpenPathDelegate {
                         if parent_path == &self.prompt_root && user_input.file.string.is_empty() {
                             PathBuf::from(&self.prompt_root)
                         } else {
-                            let Some(prompted_path) = self
-                                .path_style
-                                .join_path_preserving_components(
-                                    Path::new(self.lister.resolve_tilde(parent_path, cx).as_ref()),
-                                    &user_input.file.string,
-                                )
-                                .log_err()
-                            else {
-                                return;
-                            };
-                            prompted_path
+                            let parent_path = self.lister.resolve_tilde(parent_path, cx);
+                            PathBuf::from(format!("{parent_path}{}", user_input.file.string))
                         };
                     if user_input.exists {
                         self.should_dismiss = false;
@@ -844,16 +897,22 @@ impl PickerDelegate for OpenPathDelegate {
                                     if answer != Some(0) {
                                         return;
                                     }
-                                    if let Some(tx) = picker.delegate.tx.take() {
-                                        tx.send(Some(vec![prompted_path])).ok();
+                                    if let Some(on_confirm) = picker.delegate.on_confirm.take() {
+                                        on_confirm(Some(OpenPathPromptResult {
+                                            paths: vec![prompted_path],
+                                            open_in_new_window,
+                                        }));
                                     }
                                     cx.emit(gpui::DismissEvent);
                                 })
                                 .ok();
                         });
                         return;
-                    } else if let Some(tx) = self.tx.take() {
-                        tx.send(Some(vec![prompted_path])).ok();
+                    } else if let Some(on_confirm) = self.on_confirm.take() {
+                        on_confirm(Some(OpenPathPromptResult {
+                            paths: vec![prompted_path],
+                            open_in_new_window,
+                        }));
                     }
                 }
             },
@@ -868,8 +927,8 @@ impl PickerDelegate for OpenPathDelegate {
 
     fn dismissed(&mut self, _: &mut Window, cx: &mut Context<Picker<Self>>) {
         self.cancel_flag.store(true, atomic::Ordering::Release);
-        if let Some(tx) = self.tx.take() {
-            tx.send(None).ok();
+        if let Some(on_confirm) = self.on_confirm.take() {
+            on_confirm(None);
         }
         cx.emit(gpui::DismissEvent)
     }
@@ -1047,7 +1106,7 @@ impl PickerDelegate for OpenPathDelegate {
             Button::new("open-current-directory", "Open")
                 .on_click(cx.listener(|picker, _, _window, cx| {
                     let query = picker.query(cx);
-                    picker.delegate.confirm_directory(&query, cx);
+                    picker.delegate.confirm_directory(&query, false, cx);
                 }))
                 .into_any_element()
         })

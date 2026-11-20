@@ -2,13 +2,10 @@
 use anyhow::Context as _;
 use anyhow::Result;
 use async_trait::async_trait;
-use gpui::AsyncApp;
-use http_client::github::GitHubLspBinaryVersion;
+use github_releases::GitHubLspBinaryVersion;
 #[cfg(not(target_family = "wasm"))]
-use http_client::{
-    github::{AssetKind, build_asset_url},
-    github_download::download_server_binary,
-};
+use github_releases::{AssetKind, build_asset_url, download_server_binary};
+use gpui::AsyncApp;
 use language::{LspAdapter, LspAdapterDelegate, LspInstaller, Toolchain};
 use lsp::{CodeActionKind, LanguageServerBinary, LanguageServerName, Uri};
 use node_runtime::{NodeRuntime, read_package_installed_version};
@@ -164,7 +161,8 @@ impl LspInstaller for EsLintLspAdapter {
                 #[cfg(not(target_family = "wasm"))]
                 {
                     download_server_binary(
-                        &*delegate.http_client(),
+                        delegate.background_executor(),
+                        delegate.http_client(),
                         &_version.url,
                         None,
                         &destination_path,

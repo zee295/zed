@@ -1,13 +1,6 @@
 mod async_body;
-pub mod github;
-#[cfg(all(not(target_family = "wasm"), feature = "github-download"))]
-pub mod github_download;
-#[cfg(all(target_family = "wasm", feature = "github-download"))]
-pub mod github_download {
-    include!("github_download_wasm.rs");
-}
 
-pub use anyhow::{Result, anyhow};
+use anyhow::Result;
 pub use async_body::{AsyncBody, Inner, Json};
 pub use http::{self, Method, Request, Response, StatusCode, Uri, request::Builder};
 use http::{HeaderName, HeaderValue};

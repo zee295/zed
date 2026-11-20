@@ -1007,6 +1007,7 @@ fn install_menus(cx: &mut App) {
 #[cfg(target_family = "wasm")]
 fn install_web_open_actions(cx: &mut App) {
     use gpui::PathPromptOptions;
+    use workspace::OpenPathPromptMode;
 
     cx.observe_new(|workspace: &mut workspace::Workspace, _window, _cx| {
         workspace
@@ -1021,7 +1022,7 @@ fn install_web_open_actions(cx: &mut App) {
                         multiple: true,
                         prompt: Some("Open file or folder from server".into()),
                     },
-                    false,
+                    OpenPathPromptMode::SelectPath,
                     window,
                     cx,
                 );
@@ -1037,7 +1038,7 @@ fn install_web_open_actions(cx: &mut App) {
                         multiple: true,
                         prompt: Some("Open file from server".into()),
                     },
-                    false,
+                    OpenPathPromptMode::SelectPath,
                     window,
                     cx,
                 );
@@ -1053,7 +1054,7 @@ fn install_web_open_actions(cx: &mut App) {
                         multiple: true,
                         prompt: Some("Open file from server".into()),
                     },
-                    false,
+                    OpenPathPromptMode::SelectPath,
                     window,
                     cx,
                 );
@@ -1069,7 +1070,7 @@ fn install_web_open_actions(cx: &mut App) {
                         multiple: false,
                         prompt: Some("Open folder from server".into()),
                     },
-                    false,
+                    OpenPathPromptMode::SelectPath,
                     window,
                     cx,
                 );
@@ -1218,7 +1219,7 @@ fn init_app_state(
         }
     });
     smol::set_remote_client(remote_client.clone());
-    http_client::github_download::set_remote_client(remote_client.clone());
+    github_releases::set_remote_client(remote_client.clone());
     terminal::set_remote_client(remote_client.clone());
     web_agent_panel::set_remote_client(remote_client.clone());
     // Server-side SQLite for workspace/KVP persistence.

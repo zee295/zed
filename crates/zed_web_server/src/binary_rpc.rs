@@ -1,5 +1,5 @@
 use anyhow::{Context as _, Result, bail, ensure};
-use http_client::{github::AssetKind, github_download};
+use github_releases::{AssetKind, DownloadedAsset, download_server_asset};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Component, Path};
@@ -37,12 +37,12 @@ pub async fn download(fs: &FsRpc, params: Value) -> Result<Value> {
                 && !file_name.contains('\\'),
             "binary name must be a single filename"
         );
-        github_download::download_server_raw_binary(
+        download_server_asset(
             &client,
             &request.url,
             request.digest.as_deref(),
             &destination,
-            &file_name,
+            DownloadedAsset::RawBinary(file_name),
         )
         .await?;
     } else {
@@ -53,12 +53,12 @@ pub async fn download(fs: &FsRpc, params: Value) -> Result<Value> {
             "zip" => AssetKind::Zip,
             _ => bail!("unsupported binary archive kind"),
         };
-        github_download::download_server_binary(
+        download_server_asset(
             &client,
             &request.url,
             request.digest.as_deref(),
             &destination,
-            kind,
+            DownloadedAsset::Archive(kind),
         )
         .await?;
     }
