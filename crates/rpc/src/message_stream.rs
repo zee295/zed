@@ -1,5 +1,3 @@
-#![allow(non_snake_case)]
-
 pub use ::proto::*;
 
 use futures::{SinkExt as _, StreamExt as _};

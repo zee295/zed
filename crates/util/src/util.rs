@@ -4,6 +4,8 @@ extern crate self as util;
 pub mod archive;
 pub mod command;
 pub mod fs;
+#[cfg(target_os = "linux")]
+pub mod libc_type;
 pub mod process;
 pub mod shell;
 pub mod shell_builder;

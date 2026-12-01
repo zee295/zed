@@ -38,7 +38,7 @@
 1 crates/project/src/git_store/job_debug_queue.rs:use std::time::Instant;
 1 crates/project/src/lsp_store.rs:std::time::Instant
 1 crates/project/src/lsp_store.rs:use std::time::Instant;
-5 crates/recent_projects/src/remote_connections.rs:std::time::Instant
+6 crates/recent_projects/src/remote_connections.rs:std::time::Instant
 1 crates/sandbox/src/macos_seatbelt.rs:use std::time::{Duration, Instant};
 4 crates/sidebar/src/sidebar_tests.rs:std::time::Instant
 1 crates/terminal/src/alacritty/hyperlinks.rs:std::time::Instant
