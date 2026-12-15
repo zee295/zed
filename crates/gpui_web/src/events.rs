@@ -246,7 +246,8 @@ impl WebWindowInner {
             })
             .unwrap_or(false);
         let modifiers = match (platform_info(&self.browser_window).os, terminal_input) {
-            (gpui::OperatingSystem::Mac, _) => Modifiers::command(),
+            // iOS uses the macOS keymap, where paste is cmd-v.
+            (gpui::OperatingSystem::Mac | gpui::OperatingSystem::Ios, _) => Modifiers::command(),
             (gpui::OperatingSystem::Linux, true) => Modifiers {
                 control: true,
                 shift: true,
@@ -946,6 +947,24 @@ impl WebWindowInner {
             let is_held = event.repeat();
             let key_char = compute_key_char(&event, &key, &modifiers);
 
+            // Handlers that expose no text (the terminal) are never mirrored:
+            // their element only accumulates typed input, deleting from it
+            // imports as an empty replacement, and once it is empty Safari
+            // fires no beforeinput at all. Deletions must bypass the mirror.
+            let bypass_mirror = matches!(key.as_str(), "backspace" | "delete")
+                && this
+                    .with_input_handler(|handler| {
+                        let selection = handler.selected_text_range(false)?;
+                        let mut adjusted = None;
+                        Some(
+                            handler
+                                .text_for_range(selection.range, &mut adjusted)
+                                .is_none(),
+                        )
+                    })
+                    .flatten()
+                    .unwrap_or(false);
+
             // The software keyboard must edit the mirror itself: cancelling
             // keydown prevents iOS from updating its autocorrect context and
             // from delivering the corresponding beforeinput/input events.
@@ -955,6 +974,7 @@ impl WebWindowInner {
                 && !modifiers.platform
                 && !modifiers.control
                 && !modifiers.alt
+                && !bypass_mirror
                 && (key_char.is_some() || matches!(key.as_str(), "backspace" | "delete" | "enter"))
             {
                 return;
@@ -978,6 +998,12 @@ impl WebWindowInner {
                     this.schedule_ime_mirror_sync();
                     return;
                 }
+            }
+
+            if this.touch_input && bypass_mirror {
+                event.prevent_default();
+                this.schedule_ime_mirror_sync();
+                return;
             }
 
             if this.is_composing.get() || event.is_composing() {
