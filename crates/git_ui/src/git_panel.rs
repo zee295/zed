@@ -32,14 +32,13 @@ use editor::{Editor, EditorElement, EditorMode, MultiBuffer, MultiBufferOffset, 
 use editor::{EditorStyle, RewrapOptions};
 use file_icons::FileIcons;
 use futures::StreamExt as _;
-use futures::channel::oneshot::Canceled;
 use git::Oid;
 use git::commit::ParsedCommitMessage;
 use git::repository::{
     Branch, CommitData, CommitDetails, CommitOptions, CommitSummary, DiffType, FetchOptions,
-    GitCommitTemplate, GitCommitter, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-    Remote, RemoteCommandOutput, ResetMode, Upstream, UpstreamTracking, UpstreamTrackingStatus,
-    get_git_committer,
+    GitAccess, GitCommitTemplate, GitCommitter, InitialGraphCommitData, LogOrder, LogSource,
+    PushOptions, Remote, RemoteCommandOutput, ResetMode, Upstream, UpstreamTracking,
+    UpstreamTrackingStatus, get_git_committer,
 };
 use git::stash::GitStash;
 use git::status::{DiffStat, StageStatus};
@@ -55,9 +54,9 @@ use git::{
 use gpui::{
     AbsoluteLength, Action, Anchor, AnyElement, AsyncApp, AsyncWindowContext, ClickEvent,
     ClipboardItem, DismissEvent, Empty, Entity, EventEmitter, FocusHandle, Focusable, KeyContext,
-    MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, ScrollStrategy, Subscription, Task,
-    TaskExt, TextStyle, UniformListScrollHandle, WeakEntity, actions, anchored, deferred,
-    uniform_list,
+    MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, ReadGlobal, ScrollStrategy,
+    Subscription, Task, TaskExt, TextStyle, UniformListScrollHandle, WeakEntity, actions, anchored,
+    deferred, uniform_list,
 };
 use itertools::Itertools;
 use language::{Buffer, BufferEvent, File};
@@ -68,11 +67,10 @@ use language_model::{
 use menu;
 use multi_buffer::ExcerptBoundaryInfo;
 use notifications::status_toast::StatusToast;
-use project::git_store::GitAccess;
 use project::{
     Fs, Project, ProjectPath,
     git_store::{
-        CommitDataState, GitStoreEvent, Repository, RepositoryEvent, RepositoryId,
+        CommitDataState, GitStore, GitStoreEvent, Repository, RepositoryEvent, RepositoryId,
         diff_buffer_list::{BranchDiffEvent, DiffBase, DiffBufferList},
         pending_op,
     },
@@ -82,6 +80,8 @@ use project::{
 use prompt_store::RULES_FILE_NAMES;
 #[cfg(target_family = "wasm")]
 const RULES_FILE_NAMES: &[&str] = &[".git-commit"];
+use url::Url;
+
 use serde::{Deserialize, Serialize};
 use settings::{
     GitPanelClickBehavior, GitPanelCommitEditor, GitPanelGroupBy, GitPanelSortBy, Settings,
@@ -134,8 +134,6 @@ actions!(
         Close,
         /// Toggles the git panel.
         Toggle,
-        /// Opens the git panel menu.
-        OpenMenu,
         /// Focuses on the commit message editor.
         FocusEditor,
         /// Focuses on the changes list.
@@ -1304,10 +1302,7 @@ fn repository_display_name(
 pub struct GitPanel {
     pub(crate) active_repository: Option<Entity<Repository>>,
     pub(crate) commit_editor: Entity<Editor>,
-    /// Whether the commit editor should fill the vertical height of the panel.
-    commit_editor_expanded: bool,
-    /// Whether the commit editor is hidden, leaving only the commit button row.
-    commit_editor_collapsed: bool,
+    commit_editor_layout: CommitEditorLayout,
     /// Set once the user toggles the editor here, so an untouched workspace keeps
     /// following `git_panel.commit_editor` instead of pinning its first value.
     commit_editor_toggled: bool,
@@ -1369,7 +1364,8 @@ pub struct GitPanel {
     _commit_message_buffer_subscription: Option<Subscription>,
     _repo_subscriptions: Vec<Subscription>,
     _settings_subscription: Subscription,
-    git_access: Option<GitAccess>,
+    git_access: Option<Result<GitAccess, SharedString>>,
+    git_access_task: Option<Task<()>>,
     commit_menu_handle: PopoverMenuHandle<ContextMenu>,
     changes_actions_menu_handle: PopoverMenuHandle<ContextMenu>,
     commit_message_model_selector: Entity<LanguageModelSelector>,
@@ -1382,6 +1378,40 @@ pub struct GitPanel {
     change_entries: Vec<GitStatusEntry>,
     /// Diff editors look up a file's entry for every header they draw.
     change_entry_indices: HashMap<RepoPath, usize>,
+}
+
+/// The layout of the commit editor within the Git panel
+#[derive(Debug, PartialEq)]
+enum CommitEditorLayout {
+    Embedded,
+    Expanded,
+    Collapsed,
+}
+
+impl CommitEditorLayout {
+    fn is_expanded(&self) -> bool {
+        matches!(self, CommitEditorLayout::Expanded)
+    }
+
+    fn is_collapsed(&self) -> bool {
+        matches!(self, CommitEditorLayout::Collapsed)
+    }
+
+    fn editor_mode(&self) -> EditorMode {
+        match self {
+            CommitEditorLayout::Expanded => EditorMode::Full {
+                scale_ui_elements_with_buffer_font_size: false,
+                show_active_line_background: false,
+                sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
+            },
+            CommitEditorLayout::Embedded | CommitEditorLayout::Collapsed => {
+                EditorMode::AutoHeight {
+                    min_lines: MAX_PANEL_EDITOR_LINES,
+                    max_lines: Some(MAX_PANEL_EDITOR_LINES),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1557,7 +1587,7 @@ impl GitPanel {
                 // whatever this workspace last persisted.
                 if commit_editor != was_commit_editor {
                     let collapsed = commit_editor == GitPanelCommitEditor::Collapsed;
-                    if collapsed != this.commit_editor_collapsed {
+                    if collapsed != this.commit_editor_layout.is_collapsed() {
                         this.toggle_commit_editor(&Default::default(), window, cx);
                     }
                 }
@@ -1657,7 +1687,7 @@ impl GitPanel {
                         this.schedule_update(window, cx);
                     }
                     GitStoreEvent::GlobalConfigurationUpdated => {
-                        this.git_access = None;
+                        this.reset_git_access();
                         this.schedule_update(window, cx);
                     }
                     GitStoreEvent::IndexWriteError(error) => {
@@ -1719,8 +1749,11 @@ impl GitPanel {
             let mut this = Self {
                 active_repository,
                 commit_editor,
-                commit_editor_expanded: false,
-                commit_editor_collapsed,
+                commit_editor_layout: if commit_editor_collapsed {
+                    CommitEditorLayout::Collapsed
+                } else {
+                    CommitEditorLayout::Embedded
+                },
                 commit_editor_toggled: commit_editor_was_serialized,
                 conflicted_count: 0,
                 conflicted_staged_count: 0,
@@ -1779,6 +1812,7 @@ impl GitPanel {
                 _repo_subscriptions: Vec::new(),
                 _settings_subscription,
                 git_access: None,
+                git_access_task: None,
                 commit_menu_handle: PopoverMenuHandle::default(),
                 changes_actions_menu_handle: PopoverMenuHandle::default(),
                 commit_message_model_selector: model_selector,
@@ -1932,22 +1966,41 @@ impl GitPanel {
         }
     }
 
-    /// Every file in the multi-selection, in display order: files marked
-    /// directly plus the descendants of marked directories.
-    fn marked_file_entries(&self) -> Vec<GitStatusEntry> {
+    /// Every file row in the multi-selection, in display order, paired with the
+    /// section its row is in.
+    ///
+    /// Not deduplicated by path, meaning that a partially staged file marked in
+    /// both "Staged" and "Unstaged" yields two rows.
+    fn marked_file_rows(&self) -> Vec<(GitStatusEntry, Option<Section>)> {
         let mut coverage = MarkedDirectoryCoverage::default();
-        let mut marked = Vec::new();
-        let mut seen_paths = HashSet::default();
+        let mut section = None;
+        let mut rows = Vec::new();
+
         for (index, entry) in self.entries.iter().enumerate() {
+            if let GitListEntry::Header(header) = entry {
+                section = Some(header.header);
+            }
+
             let covered = coverage.observe(entry, &self.marked_directories);
             if let Some(status_entry) = entry.status_entry()
                 && (covered || self.row_is_marked(index))
-                && seen_paths.insert(status_entry.repo_path.clone())
             {
-                marked.push(status_entry.clone());
+                rows.push((status_entry.clone(), section));
             }
         }
-        marked
+
+        rows
+    }
+
+    /// Every file in the multi-selection, deduplicated by path, in display
+    /// order.
+    /// Files marked directly plus the descendants of marked directories.
+    fn marked_file_entries(&self) -> Vec<GitStatusEntry> {
+        self.marked_file_rows()
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .unique_by(|entry| entry.repo_path.clone())
+            .collect()
     }
 
     fn selection_target_kind(&self) -> Option<SelectionTargetKind> {
@@ -2107,14 +2160,7 @@ impl GitPanel {
             }
         }
 
-        // Using `unique_by` allows us to deduplicate entries by `RepoPath`
-        // ensuring that if a file is partially staged, meaning it shows up on
-        // both "Staged" and "Unstaged" sections, we still report it as a single
-        // entry and not two different ones.
         self.marked_file_entries()
-            .into_iter()
-            .unique_by(|entry| entry.repo_path.clone())
-            .collect()
     }
 
     fn effective_repo_paths(&self) -> Vec<RepoPath> {
@@ -2282,7 +2328,7 @@ impl GitPanel {
         let signoff_enabled = self.signoff_enabled;
         let commit_editor_collapsed = self
             .commit_editor_toggled
-            .then_some(self.commit_editor_collapsed);
+            .then_some(self.commit_editor_layout.is_collapsed());
         let commit_messages = self.serialized_commit_messages(cx);
         let kvp = KeyValueStore::global(cx);
 
@@ -2823,8 +2869,11 @@ impl GitPanel {
     }
 
     fn focus_editor(&mut self, _: &FocusEditor, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_repository.is_none() {
+            return;
+        }
         self.set_active_tab(GitPanelTab::Changes, window, cx);
-        if self.commit_editor_collapsed {
+        if self.commit_editor_layout.is_collapsed() {
             self.toggle_commit_editor(&ToggleCommitEditor, window, cx);
         }
         self.commit_editor.update(cx, |editor, cx| {
@@ -2994,16 +3043,43 @@ impl GitPanel {
         let Some(repository) = self.active_repository.clone() else {
             return;
         };
-        for entry in self.effective_status_entries() {
+
+        for (entry, section) in self.effective_file_rows() {
             SoloDiffView::open_or_focus(
                 entry,
                 repository.clone(),
+                Self::diff_base_for_section(section),
                 self.workspace.clone(),
                 window,
                 cx,
             )
             .detach_and_notify_err(self.workspace.clone(), window, cx);
         }
+    }
+
+    /// The file rows a section-aware operation should act on, each paired with
+    /// the section its row is in. The marked rows when a multi-selection
+    /// exists, the selected entry otherwise.
+    ///
+    /// Unlike `effective_status_entries`, a multi-selection is not deduplicated
+    /// by path, so a partially staged file marked in both "Staged" and
+    /// "Unstaged" yields two rows. Without a multi-selection, every entry is
+    /// paired with the selected row's section, including the descendants of a
+    /// selected directory.
+    fn effective_file_rows(&self) -> Vec<(GitStatusEntry, Option<Section>)> {
+        if self.use_selected_entry() {
+            let section = self
+                .selected_entry
+                .and_then(|index| self.section_for_entry_index(index));
+
+            return self
+                .effective_status_entries()
+                .into_iter()
+                .map(|entry| (entry, section))
+                .collect();
+        }
+
+        self.marked_file_rows()
     }
 
     fn view_file(&mut self, _: &ViewFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -3147,7 +3223,7 @@ impl GitPanel {
         self.revert_entries(targets, action.skip_prompt, window, cx);
     }
 
-    /// The files a discard acts on, mirroring `effective_status_entries`.
+    /// The files a discard acts on, mirroring `effective_file_rows`.
     ///
     /// A partially staged file has a row in both the "Staged" and "Unstaged"
     /// sections; discarding through its "Unstaged" row keeps the staged half.
@@ -3160,37 +3236,14 @@ impl GitPanel {
             }
         };
 
-        if self.use_selected_entry() {
-            let scope = section_scope(
-                self.selected_entry
-                    .and_then(|index| self.section_for_entry_index(index)),
-            );
-            return self
-                .effective_status_entries()
-                .into_iter()
-                .map(|entry| DiscardTarget::new(entry, scope))
-                .collect();
-        }
-
         let mut targets: Vec<DiscardTarget> = Vec::new();
         let mut target_index_by_path: HashMap<RepoPath, usize> = HashMap::default();
-        let mut coverage = MarkedDirectoryCoverage::default();
-        let mut section = None;
-        for (index, entry) in self.entries.iter().enumerate() {
-            if let GitListEntry::Header(header) = entry {
-                section = Some(header.header);
-            }
-            let covered = coverage.observe(entry, &self.marked_directories);
-            let Some(status_entry) = entry.status_entry() else {
-                continue;
-            };
-            if !covered && !self.row_is_marked(index) {
-                continue;
-            }
 
+        for (entry, section) in self.effective_file_rows() {
             // A file selected in both sections loses its whole diff.
             let scope = section_scope(section);
-            match target_index_by_path.get(&status_entry.repo_path) {
+
+            match target_index_by_path.get(&entry.repo_path) {
                 Some(&index) => {
                     if scope == DiscardScope::All
                         && let Some(target) = targets.get_mut(index)
@@ -3199,11 +3252,12 @@ impl GitPanel {
                     }
                 }
                 None => {
-                    target_index_by_path.insert(status_entry.repo_path.clone(), targets.len());
-                    targets.push(DiscardTarget::new(status_entry.clone(), scope));
+                    target_index_by_path.insert(entry.repo_path.clone(), targets.len());
+                    targets.push(DiscardTarget::new(entry, scope));
                 }
             }
         }
+
         targets
     }
 
@@ -3529,7 +3583,6 @@ impl GitPanel {
                         .collect::<Vec<_>>()
                 });
                 this.update_visible_entries(window, cx);
-                cx.notify();
                 checkouts
             })?;
             // Dropping a checkout task cancels it and leaves its pending op
@@ -5354,82 +5407,89 @@ impl GitPanel {
             repository.snapshot().work_directory_abs_path
         });
 
-        if let Some(path_str) = path.to_str() {
-            let path_arg = String::from(path_str);
-            let args = vec![
-                String::from("--global"),
-                String::from("--add"),
-                String::from("safe.directory"),
-                path_arg,
-            ];
-
-            self.project
-                .read(cx)
-                .git_config(path, args, cx)
-                .detach_and_log_err(cx);
-        }
+        let git_config = match path.to_str() {
+            Some(path_str) => {
+                let path_arg = String::from(path_str);
+                let args = vec![
+                    String::from("--global"),
+                    String::from("--add"),
+                    String::from("safe.directory"),
+                    path_arg,
+                ];
+                self.project.read(cx).git_config(path, args, cx)
+            }
+            None => Task::ready(Err(anyhow::anyhow!("{path:?} is not a valid UTF-8 path"))),
+        };
+        cx.spawn(async move |git_panel, cx| match git_config.await {
+            Ok(_) => cx.update(GitStore::rescan_after_global_config_write),
+            Err(error) => {
+                log::error!("Error while adding a safe directory: {error:?}");
+                git_panel
+                    .update(cx, |git_panel, cx| {
+                        git_panel.show_error_toast("config", error, cx)
+                    })
+                    .ok();
+            }
+        })
+        .detach();
     }
 
     pub fn create_pull_request(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = (|| -> anyhow::Result<()> {
-            let repo = self
-                .active_repository
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("No active repository"))?;
-
-            let (branch, remote_origin, remote_upstream) = {
-                let repository = repo.read(cx);
-                (
-                    repository.branch.clone(),
-                    repository.remote_origin_url.clone(),
-                    repository.remote_upstream_url.clone(),
-                )
-            };
-
-            let branch = branch.ok_or_else(|| anyhow::anyhow!("No active branch"))?;
-            let source_branch = branch
-                .upstream
-                .as_ref()
-                .filter(|upstream| matches!(upstream.tracking, UpstreamTracking::Tracked(_)))
-                .and_then(|upstream| upstream.branch_name())
-                .ok_or_else(|| anyhow::anyhow!("No remote configured for repository"))?;
-            let source_branch = source_branch.to_string();
-
-            let remote_url = branch
-                .upstream
-                .as_ref()
-                .and_then(|upstream| match upstream.remote_name() {
-                    Some("upstream") => remote_upstream.as_deref(),
-                    Some(_) => remote_origin.as_deref(),
-                    None => None,
-                })
-                .or(remote_origin.as_deref())
-                .or(remote_upstream.as_deref())
-                .ok_or_else(|| anyhow::anyhow!("No remote configured for repository"))?;
-            let remote_url = remote_url.to_string();
-
-            let provider_registry = GitHostingProviderRegistry::global(cx);
-            let Some((provider, parsed_remote)) =
-                git::parse_git_remote_url(provider_registry, &remote_url)
-            else {
-                return Err(anyhow::anyhow!("Unsupported remote URL: {}", remote_url));
-            };
-
-            let Some(url) = provider.build_create_pull_request_url(&parsed_remote, &source_branch)
-            else {
-                return Err(anyhow::anyhow!("Unable to construct pull request URL"));
-            };
-
-            cx.open_url(url.as_str());
-            Ok(())
-        })();
-
-        if let Err(err) = result {
-            log::error!("Error while creating pull request {:?}", err);
-            cx.defer_in(window, |panel, _window, cx| {
-                panel.show_error_toast("create pull request", err, cx);
-            });
+        match self.create_pull_request_url(cx) {
+            Ok(url) => cx.open_url(url.as_str()),
+            Err(err) => {
+                log::error!("Error while creating pull request {:?}", err);
+                cx.defer_in(window, |panel, _window, cx| {
+                    panel.show_error_toast("create pull request", err, cx);
+                });
+            }
         }
+    }
+
+    /// Builds the URL for creating a pull request for the current branch using
+    /// the repository's git hosting provider. Used both by the
+    /// `CreatePullRequest` action and the post-push toast.
+    fn create_pull_request_url(&self, cx: &App) -> anyhow::Result<Url> {
+        let repository = self
+            .active_repository
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("No active repository"))?
+            .read(cx);
+        let branch = repository
+            .branch
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("No active branch"))?;
+        let source_branch = branch
+            .upstream
+            .as_ref()
+            .filter(|upstream| matches!(upstream.tracking, UpstreamTracking::Tracked(_)))
+            .and_then(|upstream| upstream.branch_name())
+            .ok_or_else(|| anyhow::anyhow!("No remote configured for repository"))?;
+
+        let remote_url = branch
+            .upstream
+            .as_ref()
+            .and_then(|upstream| match upstream.remote_name() {
+                Some("upstream") => repository.remote_upstream_url.as_deref(),
+                Some(_) => repository.remote_origin_url.as_deref(),
+                None => None,
+            })
+            .or(repository.remote_origin_url.as_deref())
+            .or(repository.remote_upstream_url.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("No remote configured for repository"))?;
+
+        let provider_registry = GitHostingProviderRegistry::global(cx);
+        let Some((provider, parsed_remote)) =
+            git::parse_git_remote_url(provider_registry, remote_url)
+        else {
+            return Err(anyhow::anyhow!("Unsupported remote URL: {remote_url}"));
+        };
+
+        let url = provider
+            .build_create_pull_request_url(&parsed_remote, source_branch)
+            .ok_or_else(|| anyhow::anyhow!("Unable to construct pull request URL"))?;
+
+        Ok(url)
     }
 
     fn askpass_delegate(
@@ -5581,7 +5641,7 @@ impl GitPanel {
                     .committer_name
                     .clone()
                     .or_else(|| participant.user.name.clone())
-                    .unwrap_or_else(|| participant.user.username.clone().to_string());
+                    .unwrap_or_else(|| participant.user.username.to_string());
                 new_co_authors.push((name, email.clone()))
             }
         }
@@ -5603,7 +5663,7 @@ impl GitPanel {
             .name
             .clone()
             .or_else(|| user.name.clone())
-            .unwrap_or_else(|| user.username.clone().to_string());
+            .unwrap_or_else(|| user.username.to_string());
         Some((name, email))
     }
 
@@ -5865,7 +5925,7 @@ impl GitPanel {
                 // restores the pre-amend draft into that repository's buffer.
                 self.set_amend_pending(false, cx);
             }
-            self.git_access = None;
+            self.reset_git_access();
             self._repo_subscriptions.clear();
             if self.active_tab == GitPanelTab::History {
                 self.set_commit_history(CommitHistory::Loading, cx);
@@ -5924,7 +5984,9 @@ impl GitPanel {
                 // request may never resolve (for example, a collab host that
                 // doesn't know about `LoadCommitTemplate`) and must not block the
                 // commit editor from attaching to the shared buffer.
-                let buffer = load_buffer.await?;
+                let Some(buffer) = load_buffer.await? else {
+                    return Ok(());
+                };
                 git_panel.update_in(cx, |git_panel, window, cx| {
                     if git_panel
                         .commit_editor
@@ -6007,6 +6069,11 @@ impl GitPanel {
         });
     }
 
+    fn reset_git_access(&mut self) {
+        self.git_access = None;
+        self.git_access_task = None;
+    }
+
     fn update_visible_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path_style = self.project.read(cx).path_style(cx);
         let selected_change = self.selected_entry.and_then(|index| {
@@ -6021,7 +6088,7 @@ impl GitPanel {
         let active_repository = self.project.read(cx).active_repository(cx);
         if active_repository != self.active_repository {
             self.active_repository = active_repository;
-            self.git_access = None;
+            self.reset_git_access();
             self.clear_marks();
             self.reset_branch_state(window, cx);
         }
@@ -6052,29 +6119,20 @@ impl GitPanel {
         let is_tree_view = matches!(self.view_mode, GitPanelViewMode::Tree(_));
 
         if let Some(active_repo) = self.active_repository.as_ref() {
-            if self.git_access.is_none() {
-                let access = active_repo.update(cx, |active_repo, cx| active_repo.access(cx));
+            if self.git_access_task.is_none() {
+                let access = active_repo.read(cx).access(cx);
 
-                cx.spawn_in(window, async move |git_panel, cx| {
-                    // When the user does not own the `.git` folder, the
-                    // `GitStore.spawn_local_git_worker` will fail to create the
-                    // receiver for Git jobs, so this access check will be
-                    // cancelled.
-                    //
-                    // We assume `GitAccess::No` on cancellation. I believe this is
-                    // imprecise, other failures could also cause cancellation, but
-                    // the consequence is just showing the "unsafe repo" UI, which
-                    // seems acceptable for this edge case.
-                    let access = match access.await {
-                        Ok(access) => access,
-                        Err(Canceled) => GitAccess::No,
-                    };
-
-                    git_panel.update(cx, |this, _cx| {
-                        this.git_access = Some(access);
-                    })
-                })
-                .detach_and_log_err(cx);
+                self.git_access_task = Some(cx.spawn_in(window, async move |git_panel, cx| {
+                    let access = access.await.map_err(|error| {
+                        SharedString::from(format!("{error:#}").trim().to_owned())
+                    });
+                    git_panel
+                        .update(cx, |git_panel, cx| {
+                            git_panel.git_access = Some(access);
+                            cx.notify();
+                        })
+                        .ok();
+                }));
             }
         }
 
@@ -6545,6 +6603,14 @@ impl GitPanel {
         }
     }
 
+    fn diff_base_for_section(section: Option<Section>) -> DiffBase {
+        match section {
+            Some(Section::Staged) => DiffBase::Staged,
+            Some(Section::Unstaged) => DiffBase::Index,
+            _ => DiffBase::Head,
+        }
+    }
+
     fn update_counts(&mut self, repo: &Repository) {
         self.show_placeholders = false;
         self.conflicted_count = 0;
@@ -6723,7 +6789,7 @@ impl GitPanel {
         E: std::fmt::Debug + std::fmt::Display,
     {
         if let Ok(Some(workspace)) = weak_this.update(cx, |this, _cx| this.workspace.upgrade()) {
-            let _ = workspace.update(cx, |workspace, cx| {
+            workspace.update(cx, |workspace, cx| {
                 workspace.show_error(format!("Failed to generate commit message: {err}"), cx);
             });
         }
@@ -6740,6 +6806,7 @@ impl GitPanel {
         };
 
         let is_push = matches!(action, RemoteAction::Push(_, _));
+        let git_panel = cx.weak_entity();
 
         workspace.update(cx, |workspace, cx| {
             let SuccessMessage { message, style } = remote_output::format_output(&action, info);
@@ -6754,7 +6821,23 @@ impl GitPanel {
                         .color(Color::Muted),
                 );
                 match (style, is_push) {
-                    (PushPrLink { label, url }, _) => {
+                    (
+                        CreatePullRequest {
+                            label,
+                            fallback_url,
+                        },
+                        _,
+                    ) => this.action(label, move |_window, cx| {
+                        // Prefer the URL built from the git hosting provider,
+                        // matching the `CreatePullRequest` action, and only
+                        // fall back to the link printed by the remote.
+                        let url = git_panel
+                            .read_with(cx, |panel, cx| panel.create_pull_request_url(cx))
+                            .ok()
+                            .and_then(|url| url.log_err());
+                        cx.open_url(url.as_ref().map_or(fallback_url.as_str(), Url::as_str));
+                    }),
+                    (OpenPullRequest { label, url }, _) => {
                         this.action(label, move |_window, cx| cx.open_url(&url))
                     }
                     (Toast | ToastWithLog { .. }, true) => {
@@ -6938,7 +7021,8 @@ impl GitPanel {
 
         let button = if can_commit && has_commit_model_configuration_error {
             button.hoverable_tooltip(move |_window, cx| {
-                cx.new(|_| GenerateCommitMessageConfigurationTooltip).into()
+                cx.new(|cx| GenerateCommitMessageConfigurationTooltip::new(cx))
+                    .into()
             })
         } else {
             button.tooltip(move |_window, cx| {
@@ -7130,38 +7214,44 @@ impl GitPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.commit_editor_expanded = !self.commit_editor_expanded;
-        self.commit_editor.update(cx, |editor, _cx| {
-            if self.commit_editor_expanded {
-                editor.set_mode(EditorMode::Full {
-                    scale_ui_elements_with_buffer_font_size: false,
-                    show_active_line_background: false,
-                    sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
-                })
-            } else {
-                editor.set_mode(EditorMode::AutoHeight {
-                    min_lines: MAX_PANEL_EDITOR_LINES,
-                    max_lines: Some(MAX_PANEL_EDITOR_LINES),
-                })
+        let was_collapsed = self.commit_editor_layout.is_collapsed();
+        self.commit_editor_layout = match self.commit_editor_layout {
+            CommitEditorLayout::Expanded => CommitEditorLayout::Embedded,
+            CommitEditorLayout::Embedded | CommitEditorLayout::Collapsed => {
+                CommitEditorLayout::Expanded
             }
+        };
+        self.commit_editor.update(cx, |editor, _cx| {
+            editor.set_mode(self.commit_editor_layout.editor_mode())
         });
-
+        if was_collapsed {
+            self.commit_editor_toggled = true;
+            self.serialize(cx);
+        }
         cx.notify();
     }
 
     fn toggle_commit_editor(
         &mut self,
         _: &ToggleCommitEditor,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.commit_editor_collapsed = !self.commit_editor_collapsed;
+        let was_expanded = self.commit_editor_layout.is_expanded();
+        self.commit_editor_layout = match self.commit_editor_layout {
+            CommitEditorLayout::Collapsed => CommitEditorLayout::Embedded,
+            CommitEditorLayout::Embedded | CommitEditorLayout::Expanded => {
+                CommitEditorLayout::Collapsed
+            }
+        };
         self.commit_editor_toggled = true;
-        // Filling the panel and being hidden are mutually exclusive states, so
-        // collapsing has to undo the fill rather than leave it dangling.
-        if self.commit_editor_collapsed && self.commit_editor_expanded {
-            self.toggle_fill_commit_editor(&Default::default(), window, cx);
+
+        if was_expanded {
+            self.commit_editor.update(cx, |editor, _cx| {
+                editor.set_mode(self.commit_editor_layout.editor_mode());
+            });
         }
+
         self.serialize(cx);
         cx.notify();
     }
@@ -7266,7 +7356,7 @@ impl GitPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        if matches!(self.git_access, Some(GitAccess::No)) {
+        if matches!(self.git_access, Some(Ok(GitAccess::No) | Err(_))) {
             return None;
         }
 
@@ -7285,6 +7375,7 @@ impl GitPanel {
                 .w_full()
                 .pl_1()
                 .pr_2()
+                .py(DynamicSpacing::Base04.rems(cx))
                 .flex_none()
                 .flex_wrap()
                 .gap_1()
@@ -7433,7 +7524,7 @@ impl GitPanel {
                     })),
             )
             .child({
-                let (icon, label) = if self.commit_editor_expanded {
+                let (icon, label) = if self.commit_editor_layout.is_expanded() {
                     (IconName::Minimize, "Collapse Commit Editor")
                 } else {
                     (IconName::Maximize, "Expand Commit Editor")
@@ -7461,7 +7552,7 @@ impl GitPanel {
                     }))
             });
 
-        let collapsed = self.commit_editor_collapsed;
+        let collapsed = self.commit_editor_layout.is_collapsed();
         let toggle_commit_editor_button = {
             let (icon, label) = if collapsed {
                 (IconName::ChevronUp, "Show Commit Editor")
@@ -7481,7 +7572,9 @@ impl GitPanel {
         };
 
         let footer = v_flex()
-            .when(self.commit_editor_expanded, |this| this.flex_1().min_h_0())
+            .when(self.commit_editor_layout.is_expanded(), |this| {
+                this.flex_1().min_h_0()
+            })
             .child(PanelRepoFooter::new(
                 display_name,
                 branch,
@@ -7514,7 +7607,9 @@ impl GitPanel {
                 panel_editor_container(window, cx)
                     .id("commit-editor-container")
                     .w_full()
-                    .when(self.commit_editor_expanded, |this| this.flex_1().min_h_0())
+                    .when(self.commit_editor_layout.is_expanded(), |this| {
+                        this.flex_1().min_h_0()
+                    })
                     .border_t_1()
                     .border_color(if title_exceeds_limit {
                         cx.theme().status().warning_border
@@ -8500,8 +8595,11 @@ impl GitPanel {
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match (self.git_access, &self.active_repository) {
-            (Some(GitAccess::No), Some(repository)) => self.render_unsafe_repo_ui(repository, cx),
+        let content = match (&self.git_access, &self.active_repository) {
+            (Some(Ok(GitAccess::No)), Some(repository)) => {
+                self.render_unsafe_repo_ui(repository, cx)
+            }
+            (Some(Err(error)), Some(_)) => Self::render_repository_error_ui(error),
             (_, None) => self.render_uninitialized_ui(cx),
             (_, Some(_)) if self.is_branch_mode() => self.render_no_branch_changes_ui(cx),
             (_, Some(_)) => self.render_no_changes_ui(cx),
@@ -8532,6 +8630,19 @@ impl GitPanel {
                         })),
                 )
             })
+            .into_any_element()
+    }
+
+    fn render_repository_error_ui(error: &SharedString) -> AnyElement {
+        v_flex()
+            .px_4()
+            .gap_1()
+            .child(Label::new("Failed to open the repository").color(Color::Muted))
+            .child(
+                Label::new(error.clone())
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
             .into_any_element()
     }
 
@@ -9777,7 +9888,7 @@ impl GitPanel {
         };
         repo.update(cx, |repo, cx| {
             let rx = repo.load_commit_template_text();
-            cx.spawn(async move |_, _| rx.await?)
+            cx.background_spawn(async move { rx.await.unwrap_or(Ok(None)) })
         })
     }
 
@@ -9931,49 +10042,96 @@ impl GitPanel {
     }
 }
 
-struct GenerateCommitMessageConfigurationTooltip;
+enum GenerateCommitMessageConfigurationTooltip {
+    ConfigureProvider,
+    SavedModelUnavailable,
+}
+
+impl GenerateCommitMessageConfigurationTooltip {
+    fn new(cx: &App) -> Self {
+        let registry = LanguageModelRegistry::read_global(cx);
+        if registry.commit_message_model(cx).is_some() {
+            return Self::ConfigureProvider;
+        }
+        let Some(agent) = SettingsStore::global(cx)
+            .raw_user_settings()
+            .and_then(|settings| settings.content.agent.as_ref())
+        else {
+            return Self::ConfigureProvider;
+        };
+
+        let mut saved_model_unavailable = false;
+        for selection in [
+            agent.commit_message_model.as_ref(),
+            agent.default_model.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let provider_id =
+                language_model::LanguageModelProviderId(selection.provider.0.clone().into());
+            let Some(provider) = registry.provider(&provider_id) else {
+                return Self::ConfigureProvider;
+            };
+            if !provider.is_authenticated(cx) {
+                return Self::ConfigureProvider;
+            }
+            saved_model_unavailable |= !provider
+                .provided_models(cx)
+                .iter()
+                .any(|model| model.id().0.as_ref() == selection.model.as_str());
+        }
+
+        if saved_model_unavailable {
+            Self::SavedModelUnavailable
+        } else {
+            Self::ConfigureProvider
+        }
+    }
+}
 
 impl Render for GenerateCommitMessageConfigurationTooltip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        ui::tooltip_container(cx, |container, _cx| {
-            container
-                .gap_1p5()
-                .child(Label::new(
-                    "Configure an LLM provider to generate commit messages.",
-                ))
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(
-                            Button::new("configure-commit-message-provider", "Configure Provider")
-                                .style(ButtonStyle::Filled)
-                                .layer(ElevationIndex::ModalSurface)
-                                .label_size(LabelSize::Small)
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(
-                                        zed_actions::OpenSettingsAt {
-                                            path: "llm_providers".to_string(),
-                                            target: None,
-                                        }
-                                        .boxed_clone(),
-                                        cx,
-                                    );
-                                }),
-                        )
-                        .child(
-                            Button::new("llm-provider-docs", "See Docs")
-                                .style(ButtonStyle::OutlinedGhost)
-                                .end_icon(
-                                    Icon::new(IconName::ArrowUpRight)
-                                        .color(Color::Muted)
-                                        .size(IconSize::Small),
-                                )
-                                .label_size(LabelSize::Small)
-                                .on_click(move |_, _, cx| {
-                                    cx.open_url(&zed_urls::llm_provider_docs(cx))
-                                }),
-                        ),
-                )
+        let description = match self {
+            Self::ConfigureProvider => "Configure an LLM provider to generate commit messages.",
+            Self::SavedModelUnavailable => {
+                "Your saved model is unavailable. Choose another model in the Agent panel."
+            }
+        };
+        ui::tooltip_container(cx, move |container, _cx| {
+            container.gap_1p5().child(Label::new(description)).child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("configure-commit-message-provider", "Configure Provider")
+                            .style(ButtonStyle::Filled)
+                            .layer(ElevationIndex::ModalSurface)
+                            .label_size(LabelSize::Small)
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(
+                                    zed_actions::OpenSettingsAt {
+                                        path: "llm_providers".to_string(),
+                                        target: None,
+                                    }
+                                    .boxed_clone(),
+                                    cx,
+                                );
+                            }),
+                    )
+                    .child(
+                        Button::new("llm-provider-docs", "See Docs")
+                            .style(ButtonStyle::OutlinedGhost)
+                            .end_icon(
+                                Icon::new(IconName::ArrowUpRight)
+                                    .color(Color::Muted)
+                                    .size(IconSize::Small),
+                            )
+                            .label_size(LabelSize::Small)
+                            .on_click(move |_, _, cx| {
+                                cx.open_url(&zed_urls::llm_provider_docs(cx))
+                            }),
+                    ),
+            )
         })
     }
 }
@@ -10112,13 +10270,11 @@ impl Render for GitPanel {
             .child(
                 v_flex()
                     .size_full()
-                    .when(!self.commit_editor_expanded, |this| {
-                        this.child(self.render_tab_bar(cx))
-                    })
+                    .child(self.render_tab_bar(cx))
                     .map(|this| match self.active_tab {
                         GitPanelTab::Changes => this
                             .children(self.render_changes_header(window, cx))
-                            .when(!self.commit_editor_expanded, |this| {
+                            .when(!self.commit_editor_layout.is_expanded(), |this| {
                                 this.map(|this| {
                                     if let Some(repo) = self.active_repository.clone()
                                         && has_entries
@@ -10194,9 +10350,14 @@ impl editor::Addon for GitPanelAddon {
 
 impl Panel for GitPanel {
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
+        let focus_commit_editor = match self.commit_editor_layout {
+            CommitEditorLayout::Collapsed => false,
+            CommitEditorLayout::Expanded => true,
+            CommitEditorLayout::Embedded => self.entries.is_empty(),
+        };
         if self.active_tab == GitPanelTab::Changes
-            && !self.commit_editor_collapsed
-            && (self.entries.is_empty() || self.commit_editor_expanded)
+            && self.active_repository.is_some()
+            && focus_commit_editor
         {
             self.commit_editor.focus_handle(cx)
         } else {
@@ -10616,170 +10777,162 @@ impl Component for PanelRepoFooter {
             .gap_6()
             .w_full()
             .flex_none()
-            .children(vec![
-                example_group_with_title(
-                    "Action Button States",
-                    vec![
-                        single_example(
-                            "No Branch",
-                            div()
-                                .w(example_width)
-                                .overflow_hidden()
-                                .child(PanelRepoFooter::new_preview(active_repository(1), None))
-                                .into_any_element(),
-                        ),
-                        single_example(
-                            "Remote status unknown",
-                            div()
-                                .w(example_width)
-                                .overflow_hidden()
-                                .child(PanelRepoFooter::new_preview(
-                                    active_repository(2),
-                                    Some(branch(unknown_upstream)),
-                                ))
-                                .into_any_element(),
-                        ),
-                        single_example(
-                            "No Remote Upstream",
-                            div()
-                                .w(example_width)
-                                .overflow_hidden()
-                                .child(PanelRepoFooter::new_preview(
-                                    active_repository(3),
-                                    Some(branch(no_remote_upstream)),
-                                ))
-                                .into_any_element(),
-                        ),
-                        single_example(
-                            "Not Ahead or Behind",
-                            div()
-                                .w(example_width)
-                                .overflow_hidden()
-                                .child(PanelRepoFooter::new_preview(
-                                    active_repository(4),
-                                    Some(branch(not_ahead_or_behind_upstream)),
-                                ))
-                                .into_any_element(),
-                        ),
-                        single_example(
-                            "Behind remote",
-                            div()
-                                .w(example_width)
-                                .overflow_hidden()
-                                .child(PanelRepoFooter::new_preview(
-                                    active_repository(5),
-                                    Some(branch(behind_upstream)),
-                                ))
-                                .into_any_element(),
-                        ),
-                        single_example(
-                            "Ahead of remote",
-                            div()
-                                .w(example_width)
-                                .overflow_hidden()
-                                .child(PanelRepoFooter::new_preview(
-                                    active_repository(6),
-                                    Some(branch(ahead_of_upstream)),
-                                ))
-                                .into_any_element(),
-                        ),
-                        single_example(
-                            "Ahead and behind remote",
-                            div()
-                                .w(example_width)
-                                .overflow_hidden()
-                                .child(PanelRepoFooter::new_preview(
-                                    active_repository(7),
-                                    Some(branch(ahead_and_behind_upstream)),
-                                ))
-                                .into_any_element(),
-                        ),
-                    ],
-                )
-                .grow()
-                .vertical(),
-            ])
-            .children(vec![
-                example_group_with_title(
-                    "Labels",
-                    vec![
-                        single_example(
-                            "Short Branch & Repo",
-                            div()
-                                .w(example_width)
-                                .overflow_hidden()
-                                .child(PanelRepoFooter::new_preview(
-                                    SharedString::from("zed"),
-                                    Some(custom("main", behind_upstream)),
-                                ))
-                                .into_any_element(),
-                        ),
-                        single_example(
-                            "Long Branch",
-                            div()
-                                .w(example_width)
-                                .overflow_hidden()
-                                .child(PanelRepoFooter::new_preview(
-                                    SharedString::from("zed"),
-                                    Some(custom(
-                                        "redesign-and-update-git-ui-list-entry-style",
-                                        behind_upstream,
-                                    )),
-                                ))
-                                .into_any_element(),
-                        ),
-                        single_example(
-                            "Long Repo",
-                            div()
-                                .w(example_width)
-                                .overflow_hidden()
-                                .child(PanelRepoFooter::new_preview(
-                                    SharedString::from("zed-industries-community-examples"),
-                                    Some(custom("gpui", ahead_of_upstream)),
-                                ))
-                                .into_any_element(),
-                        ),
-                        single_example(
-                            "Long Repo & Branch",
-                            div()
-                                .w(example_width)
-                                .overflow_hidden()
-                                .child(PanelRepoFooter::new_preview(
-                                    SharedString::from("zed-industries-community-examples"),
-                                    Some(custom(
-                                        "redesign-and-update-git-ui-list-entry-style",
-                                        behind_upstream,
-                                    )),
-                                ))
-                                .into_any_element(),
-                        ),
-                        single_example(
-                            "Uppercase Repo",
-                            div()
-                                .w(example_width)
-                                .overflow_hidden()
-                                .child(PanelRepoFooter::new_preview(
-                                    SharedString::from("LICENSES"),
-                                    Some(custom("main", ahead_of_upstream)),
-                                ))
-                                .into_any_element(),
-                        ),
-                        single_example(
-                            "Uppercase Branch",
-                            div()
-                                .w(example_width)
-                                .overflow_hidden()
-                                .child(PanelRepoFooter::new_preview(
-                                    SharedString::from("zed"),
-                                    Some(custom("update-README", behind_upstream)),
-                                ))
-                                .into_any_element(),
-                        ),
-                    ],
-                )
-                .grow()
-                .vertical(),
-            ])
+            .children(vec![example_group_with_title(
+                "Action Button States",
+                vec![
+                    single_example(
+                        "No Branch",
+                        div()
+                            .w(example_width)
+                            .overflow_hidden()
+                            .child(PanelRepoFooter::new_preview(active_repository(1), None))
+                            .into_any_element(),
+                    ),
+                    single_example(
+                        "Remote status unknown",
+                        div()
+                            .w(example_width)
+                            .overflow_hidden()
+                            .child(PanelRepoFooter::new_preview(
+                                active_repository(2),
+                                Some(branch(unknown_upstream)),
+                            ))
+                            .into_any_element(),
+                    ),
+                    single_example(
+                        "No Remote Upstream",
+                        div()
+                            .w(example_width)
+                            .overflow_hidden()
+                            .child(PanelRepoFooter::new_preview(
+                                active_repository(3),
+                                Some(branch(no_remote_upstream)),
+                            ))
+                            .into_any_element(),
+                    ),
+                    single_example(
+                        "Not Ahead or Behind",
+                        div()
+                            .w(example_width)
+                            .overflow_hidden()
+                            .child(PanelRepoFooter::new_preview(
+                                active_repository(4),
+                                Some(branch(not_ahead_or_behind_upstream)),
+                            ))
+                            .into_any_element(),
+                    ),
+                    single_example(
+                        "Behind remote",
+                        div()
+                            .w(example_width)
+                            .overflow_hidden()
+                            .child(PanelRepoFooter::new_preview(
+                                active_repository(5),
+                                Some(branch(behind_upstream)),
+                            ))
+                            .into_any_element(),
+                    ),
+                    single_example(
+                        "Ahead of remote",
+                        div()
+                            .w(example_width)
+                            .overflow_hidden()
+                            .child(PanelRepoFooter::new_preview(
+                                active_repository(6),
+                                Some(branch(ahead_of_upstream)),
+                            ))
+                            .into_any_element(),
+                    ),
+                    single_example(
+                        "Ahead and behind remote",
+                        div()
+                            .w(example_width)
+                            .overflow_hidden()
+                            .child(PanelRepoFooter::new_preview(
+                                active_repository(7),
+                                Some(branch(ahead_and_behind_upstream)),
+                            ))
+                            .into_any_element(),
+                    ),
+                ],
+            )])
+            .children(vec![example_group_with_title(
+                "Labels",
+                vec![
+                    single_example(
+                        "Short Branch & Repo",
+                        div()
+                            .w(example_width)
+                            .overflow_hidden()
+                            .child(PanelRepoFooter::new_preview(
+                                SharedString::from("zed"),
+                                Some(custom("main", behind_upstream)),
+                            ))
+                            .into_any_element(),
+                    ),
+                    single_example(
+                        "Long Branch",
+                        div()
+                            .w(example_width)
+                            .overflow_hidden()
+                            .child(PanelRepoFooter::new_preview(
+                                SharedString::from("zed"),
+                                Some(custom(
+                                    "redesign-and-update-git-ui-list-entry-style",
+                                    behind_upstream,
+                                )),
+                            ))
+                            .into_any_element(),
+                    ),
+                    single_example(
+                        "Long Repo",
+                        div()
+                            .w(example_width)
+                            .overflow_hidden()
+                            .child(PanelRepoFooter::new_preview(
+                                SharedString::from("zed-industries-community-examples"),
+                                Some(custom("gpui", ahead_of_upstream)),
+                            ))
+                            .into_any_element(),
+                    ),
+                    single_example(
+                        "Long Repo & Branch",
+                        div()
+                            .w(example_width)
+                            .overflow_hidden()
+                            .child(PanelRepoFooter::new_preview(
+                                SharedString::from("zed-industries-community-examples"),
+                                Some(custom(
+                                    "redesign-and-update-git-ui-list-entry-style",
+                                    behind_upstream,
+                                )),
+                            ))
+                            .into_any_element(),
+                    ),
+                    single_example(
+                        "Uppercase Repo",
+                        div()
+                            .w(example_width)
+                            .overflow_hidden()
+                            .child(PanelRepoFooter::new_preview(
+                                SharedString::from("LICENSES"),
+                                Some(custom("main", ahead_of_upstream)),
+                            ))
+                            .into_any_element(),
+                    ),
+                    single_example(
+                        "Uppercase Branch",
+                        div()
+                            .w(example_width)
+                            .overflow_hidden()
+                            .child(PanelRepoFooter::new_preview(
+                                SharedString::from("zed"),
+                                Some(custom("update-README", behind_upstream)),
+                            ))
+                            .into_any_element(),
+                    ),
+                ],
+            )])
             .into_any_element()
     }
 }
@@ -10823,6 +10976,78 @@ mod tests {
             language_model::init(cx);
             editor::init(cx);
             crate::init(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn test_commit_generation_hint_distinguishes_unavailable_saved_model(cx: &mut TestAppContext) {
+        use language_model::{
+            ZED_CLOUD_PROVIDER_ID, ZED_CLOUD_PROVIDER_NAME,
+            fake_provider::FakeLanguageModelProvider,
+        };
+
+        init_test(cx);
+        cx.update(|cx| {
+            assert!(matches!(
+                GenerateCommitMessageConfigurationTooltip::new(cx),
+                GenerateCommitMessageConfigurationTooltip::ConfigureProvider,
+            ));
+            SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings(
+                    r#"{"agent":{"default_model":{"provider":"zed.dev","model":"claude-opus-4-6"}}}"#,
+                    cx,
+                ).unwrap();
+            });
+            assert!(matches!(
+                GenerateCommitMessageConfigurationTooltip::new(cx),
+                GenerateCommitMessageConfigurationTooltip::ConfigureProvider,
+            ), "a missing provider still needs provider setup");
+
+            let provider = Arc::new(FakeLanguageModelProvider::new(
+                ZED_CLOUD_PROVIDER_ID, ZED_CLOUD_PROVIDER_NAME,
+            ));
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.register_provider(provider, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(LanguageModelRegistry::read_global(cx).commit_message_model(cx).is_none());
+            assert!(matches!(
+                GenerateCommitMessageConfigurationTooltip::new(cx),
+                GenerateCommitMessageConfigurationTooltip::SavedModelUnavailable,
+            ), "an authenticated provider with a removed saved model needs model recovery, not setup");
+
+            SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings(
+                    r#"{"agent":{"commit_message_model":{"provider":"zed.dev","model":"claude-opus-4-6"}}}"#,
+                    cx,
+                ).unwrap();
+            });
+            assert!(matches!(
+                GenerateCommitMessageConfigurationTooltip::new(cx),
+                GenerateCommitMessageConfigurationTooltip::SavedModelUnavailable,
+            ));
+
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                let available = registry.provider(&ZED_CLOUD_PROVIDER_ID).unwrap().default_model(cx);
+                registry.set_commit_message_model(available, cx);
+            });
+            assert!(matches!(
+                GenerateCommitMessageConfigurationTooltip::new(cx),
+                GenerateCommitMessageConfigurationTooltip::ConfigureProvider,
+            ), "a working background fallback must not be described as unavailable");
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.set_commit_message_model(None, cx);
+            });
+
+            SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings("{}", cx).unwrap();
+            });
+            assert!(matches!(
+                GenerateCommitMessageConfigurationTooltip::new(cx),
+                GenerateCommitMessageConfigurationTooltip::ConfigureProvider,
+            ), "without a saved selection the normal setup hint must remain");
         });
     }
 
@@ -12936,6 +13161,298 @@ mod tests {
             let staged_staging = staging_for(panel, &repo_path("src/staged.rs"));
             assert_eq!(partial_staging, StageStatus::Unstaged);
             assert_eq!(staged_staging, StageStatus::Unstaged);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_open_file_diff_uses_section_of_each_marked_entry(cx: &mut TestAppContext) {
+        use workspace::Item as _;
+
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git_panel.get_or_insert_default().group_by =
+                        Some(GitPanelGroupBy::Staging);
+                })
+            });
+        });
+
+        let (fs, project, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "partial.rs": "worktree content\n",
+                "unstaged.rs": "worktree content\n",
+            }),
+            &[],
+        )
+        .await;
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[
+                (
+                    "partial.rs",
+                    TrackedStatus {
+                        index_status: StatusCode::Modified,
+                        worktree_status: StatusCode::Modified,
+                    }
+                    .into(),
+                ),
+                (
+                    "unstaged.rs",
+                    TrackedStatus {
+                        index_status: StatusCode::Unmodified,
+                        worktree_status: StatusCode::Modified,
+                    }
+                    .into(),
+                ),
+            ],
+        );
+        fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+            state
+                .head_contents
+                .insert(repo_path("partial.rs"), "head content\n".into());
+            state
+                .index_contents
+                .insert(repo_path("partial.rs"), "index content\n".into());
+            state
+                .head_contents
+                .insert(repo_path("unstaged.rs"), "head content\n".into());
+            state
+                .index_contents
+                .insert(repo_path("unstaged.rs"), "head content\n".into());
+        })
+        .expect("fake repository should exist");
+        settle_git_panel(&project, &panel, &mut cx).await;
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            mark_file_in_section(panel, "partial.rs", Section::Staged);
+            mark_file_in_section(panel, "partial.rs", Section::Unstaged);
+            mark_file_in_section(panel, "unstaged.rs", Section::Unstaged);
+            panel.selected_entry =
+                panel.entry_by_path_in_section(&repo_path("partial.rs"), Section::Staged);
+
+            let rows: Vec<(RepoPath, Option<Section>)> = panel
+                .effective_file_rows()
+                .into_iter()
+                .map(|(entry, section)| (entry.repo_path, section))
+                .collect();
+
+            assert_eq!(
+                rows,
+                [
+                    (repo_path("partial.rs"), Some(Section::Staged)),
+                    (repo_path("partial.rs"), Some(Section::Unstaged)),
+                    (repo_path("unstaged.rs"), Some(Section::Unstaged)),
+                ]
+            );
+
+            panel.open_solo_diff(&menu::SecondaryConfirm, window, cx);
+        });
+        cx.run_until_parked();
+
+        let mut titles = workspace.read_with(&cx, |workspace, cx| {
+            workspace
+                .items_of_type::<SoloDiffView>(cx)
+                .map(|view| view.read(cx).tab_content_text(0, cx).to_string())
+                .collect::<Vec<_>>()
+        });
+        titles.sort();
+
+        assert_eq!(
+            titles,
+            [
+                "partial.rs (Staged)".to_owned(),
+                "partial.rs (Unstaged)".to_owned(),
+                "unstaged.rs (Unstaged)".to_owned(),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_open_file_diff_reuses_staged_and_unstaged_tabs(cx: &mut TestAppContext) {
+        use workspace::Item as _;
+
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git_panel.get_or_insert_default().group_by =
+                        Some(GitPanelGroupBy::Staging);
+                })
+            });
+        });
+
+        let (fs, project, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "partial.rs": "worktree content\n",
+            }),
+            &[],
+        )
+        .await;
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[(
+                "partial.rs",
+                TrackedStatus {
+                    index_status: StatusCode::Modified,
+                    worktree_status: StatusCode::Modified,
+                }
+                .into(),
+            )],
+        );
+        fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+            state
+                .head_contents
+                .insert(repo_path("partial.rs"), "head content\n".into());
+            state
+                .index_contents
+                .insert(repo_path("partial.rs"), "index content\n".into());
+        })
+        .expect("fake repository should exist");
+        settle_git_panel(&project, &panel, &mut cx).await;
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+        });
+
+        let mut opened_views = HashMap::default();
+        for (section, title) in [
+            (Section::Staged, "partial.rs (Staged)"),
+            (Section::Unstaged, "partial.rs (Unstaged)"),
+            (Section::Staged, "partial.rs (Staged)"),
+            (Section::Unstaged, "partial.rs (Unstaged)"),
+        ] {
+            panel.update_in(&mut cx, |panel, window, cx| {
+                panel.selected_entry =
+                    panel.entry_by_path_in_section(&repo_path("partial.rs"), section);
+                panel.open_diff(&menu::Confirm, window, cx);
+            });
+            cx.run_until_parked();
+            cx.dispatch_action(git::OpenFileDiff);
+            cx.run_until_parked();
+
+            let view = workspace.read_with(&cx, |workspace, cx| {
+                workspace
+                    .active_item_as::<SoloDiffView>(cx)
+                    .expect("OpenFileDiff should activate a solo diff")
+            });
+            view.read_with(&cx, |view, cx| {
+                assert_eq!(view.tab_content_text(0, cx), title);
+            });
+            if let Some(existing) = opened_views.get(title) {
+                assert_eq!(&view, existing);
+            } else {
+                opened_views.insert(title, view);
+            }
+            workspace.read_with(&cx, |workspace, cx| {
+                assert_eq!(
+                    workspace.items_of_type::<SoloDiffView>(cx).count(),
+                    opened_views.len()
+                );
+            });
+        }
+        assert_eq!(opened_views.len(), 2);
+
+        for (title, view) in &opened_views {
+            workspace.update_in(&mut cx, |workspace, window, cx| {
+                workspace.activate_item(view, true, true, window, cx);
+            });
+            cx.run_until_parked();
+            workspace.read_with(&cx, |workspace, cx| {
+                assert_eq!(
+                    workspace.active_item_as::<SoloDiffView>(cx).as_ref(),
+                    Some(view)
+                );
+                assert_eq!(view.read(cx).tab_content_text(0, cx), *title);
+                assert_eq!(workspace.items_of_type::<SoloDiffView>(cx).count(), 2);
+            });
+
+            // With a solo diff tab active, OpenFileDiff must keep reusing that
+            // tab even when the panel selection points at the other section.
+            cx.dispatch_action(git::OpenFileDiff);
+            cx.run_until_parked();
+            workspace.read_with(&cx, |workspace, cx| {
+                assert_eq!(
+                    workspace.active_item_as::<SoloDiffView>(cx).as_ref(),
+                    Some(view)
+                );
+                assert_eq!(workspace.items_of_type::<SoloDiffView>(cx).count(), 2);
+            });
+        }
+
+        let diff_views = workspace.read_with(&cx, |workspace, cx| {
+            let staged_diff = workspace
+                .item_of_type::<StagedDiff>(cx)
+                .expect("StagedDiff should exist");
+            let unstaged_diff = workspace
+                .item_of_type::<UnstagedDiff>(cx)
+                .expect("UnstagedDiff should exist");
+            [
+                (
+                    Box::new(staged_diff) as Box<dyn workspace::ItemHandle>,
+                    Section::Unstaged,
+                    "partial.rs (Staged)",
+                ),
+                (
+                    Box::new(unstaged_diff) as Box<dyn workspace::ItemHandle>,
+                    Section::Staged,
+                    "partial.rs (Unstaged)",
+                ),
+            ]
+        });
+        for (diff_view, panel_section, title) in diff_views {
+            panel.update_in(&mut cx, |panel, _window, cx| {
+                let selected_index = panel
+                    .entry_by_path_in_section(&repo_path("partial.rs"), panel_section)
+                    .expect("partial.rs should exist in both sections");
+                panel.clear_marks_and_select(selected_index, cx);
+            });
+            workspace.update_in(&mut cx, |workspace, window, cx| {
+                assert!(workspace.activate_item(diff_view.as_ref(), true, true, window, cx));
+            });
+            cx.run_until_parked();
+            panel.read_with(&cx, |panel, _| {
+                assert_eq!(
+                    panel
+                        .selected_entry
+                        .and_then(|index| panel.section_for_entry_index(index)),
+                    Some(panel_section)
+                );
+            });
+
+            cx.dispatch_action(git::OpenFileDiff);
+            cx.run_until_parked();
+            workspace.read_with(&cx, |workspace, cx| {
+                assert_eq!(
+                    workspace.active_item_as::<SoloDiffView>(cx).as_ref(),
+                    opened_views.get(title),
+                    "OpenFileDiff should preserve the active diff's base: {title}"
+                );
+                assert_eq!(workspace.items_of_type::<SoloDiffView>(cx).count(), 2);
+            });
+        }
+
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at(workspace, None, window, cx);
+        });
+        cx.run_until_parked();
+        panel.update_in(&mut cx, |panel, _window, cx| {
+            let selected_index = panel
+                .entry_by_path_in_section(&repo_path("partial.rs"), Section::Staged)
+                .expect("partial.rs should have staged changes");
+            panel.clear_marks_and_select(selected_index, cx);
+        });
+        cx.dispatch_action(git::OpenFileDiff);
+        cx.run_until_parked();
+        workspace.read_with(&cx, |workspace, cx| {
+            let view = workspace
+                .active_item_as::<SoloDiffView>(cx)
+                .expect("OpenFileDiff should activate a solo diff");
+            assert_eq!(view.read(cx).tab_content_text(0, cx), "partial.rs");
+            assert_eq!(workspace.items_of_type::<SoloDiffView>(cx).count(), 3);
         });
     }
 
@@ -15592,21 +16109,21 @@ mod tests {
         let panel = workspace.update_in(cx, GitPanel::new);
 
         panel.update_in(cx, |panel, window, cx| {
-            assert!(!panel.commit_editor_expanded);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
             assert!(matches!(
                 panel.commit_editor.read(cx).mode().clone(),
                 EditorMode::AutoHeight { .. }
             ));
 
             panel.toggle_fill_commit_editor(&ToggleFillCommitEditor, window, cx);
-            assert!(panel.commit_editor_expanded);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Expanded);
             assert!(matches!(
                 panel.commit_editor.read(cx).mode().clone(),
                 EditorMode::Full { .. }
             ));
 
             panel.toggle_fill_commit_editor(&ToggleFillCommitEditor, window, cx);
-            assert!(!panel.commit_editor_expanded);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
             assert!(matches!(
                 panel.commit_editor.read(cx).mode().clone(),
                 EditorMode::AutoHeight { .. }
@@ -15636,25 +16153,75 @@ mod tests {
         let panel = workspace.update_in(cx, GitPanel::new);
 
         panel.update_in(cx, |panel, window, cx| {
-            assert!(!panel.commit_editor_collapsed);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
 
             panel.toggle_commit_editor(&ToggleCommitEditor, window, cx);
-            assert!(panel.commit_editor_collapsed);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Collapsed);
 
             panel.toggle_commit_editor(&ToggleCommitEditor, window, cx);
-            assert!(!panel.commit_editor_collapsed);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
 
             panel.toggle_fill_commit_editor(&ToggleFillCommitEditor, window, cx);
-            assert!(panel.commit_editor_expanded);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Expanded);
 
-            // Collapsing has to undo the fill, the two states can't both hold.
             panel.toggle_commit_editor(&ToggleCommitEditor, window, cx);
-            assert!(panel.commit_editor_collapsed);
-            assert!(!panel.commit_editor_expanded);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Collapsed);
             assert!(matches!(
                 panel.commit_editor.read(cx).mode().clone(),
                 EditorMode::AutoHeight { .. }
             ));
+
+            panel.toggle_fill_commit_editor(&ToggleFillCommitEditor, window, cx);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Expanded);
+            assert!(matches!(
+                panel.commit_editor.read(cx).mode().clone(),
+                EditorMode::Full { .. }
+            ));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_toggle_fill_commit_editor_from_collapsed_persists_visibility(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            "/root",
+            json!({ "project": { ".git": {}, "src": { "main.rs": "fn main() {}" } } }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/root/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        workspace.update(cx, |workspace, _cx| {
+            workspace.set_random_database_id();
+        });
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        cx.executor().run_until_parked();
+
+        let panel = workspace.update_in(cx, GitPanel::new);
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.toggle_commit_editor(&ToggleCommitEditor, window, cx);
+            panel.toggle_fill_commit_editor(&ToggleFillCommitEditor, window, cx);
+            panel.focus_editor(&FocusEditor, window, cx);
+        });
+        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let restored_panel = GitPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .expect("panel load should succeed");
+        cx.run_until_parked();
+
+        restored_panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
         });
     }
 
@@ -15681,7 +16248,7 @@ mod tests {
         // `git_panel::ToggleFocus` to focus on the panel itself.
         panel.update_in(&mut cx, |panel, _window, cx| {
             assert!(!panel.entries.is_empty());
-            assert!(!panel.commit_editor_expanded);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
             assert_eq!(panel.focus_handle(cx), panel.focus_handle.clone());
         });
 
@@ -15690,13 +16257,39 @@ mod tests {
         // expanded.
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.toggle_fill_commit_editor(&ToggleFillCommitEditor, window, cx);
-            assert!(panel.commit_editor_expanded);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Expanded);
         });
 
         cx.dispatch_action(super::ToggleFocus);
         panel.update_in(&mut cx, |panel, window, cx| {
             assert!(panel.commit_editor.focus_handle(cx).is_focused(window));
         });
+    }
+
+    #[gpui::test]
+    async fn test_toggle_without_repository(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let (_, _project, workspace, panel, mut cx) =
+            setup_git_panel_with_changes(cx, json!({ "file": "" }), &[]).await;
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+        });
+
+        cx.dispatch_action(super::Toggle);
+        cx.run_until_parked();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            assert!(panel.active_repository.is_none());
+            assert!(panel.focus_handle.is_focused(window));
+            panel.focus_editor(&FocusEditor, window, cx);
+            assert!(panel.focus_handle.is_focused(window));
+        });
+        let right_dock = workspace.read_with(&cx, |workspace, _| workspace.right_dock().clone());
+        assert!(right_dock.read_with(&cx, |dock, _| dock.is_open()));
+
+        cx.dispatch_action(super::Toggle);
+        cx.run_until_parked();
+        assert!(!right_dock.read_with(&cx, |dock, _| dock.is_open()));
     }
 
     #[gpui::test]
@@ -18648,5 +19241,75 @@ mod tests {
         });
         settle_branch_mode(cx);
         assert!(base_picker_open(&test.workspace, cx));
+    }
+
+    #[gpui::test]
+    async fn test_repository_open_error_is_not_reported_as_unsafe_repository(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (_, _, _, panel, cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": "gitdir: ./missing\n",
+                "file.txt": "content",
+            }),
+            &[],
+        )
+        .await;
+        cx.run_until_parked();
+
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(
+                panel.git_access,
+                Some(Err(SharedString::from(format!(
+                    "opening repository at {:?}: pointed-to git dir {:?} not found",
+                    Path::new(path!("/project/.git")),
+                    Path::new(path!("/project/missing")),
+                )))),
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_dubious_ownership_and_failed_trust_directory(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, _, _, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+            &[],
+        )
+        .await;
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(panel.git_access, Some(Ok(GitAccess::Yes)));
+        });
+
+        fs.with_git_state(Path::new(path!("/project/.git")), false, |state| {
+            state.access = GitAccess::No;
+        })
+        .unwrap();
+        cx.update(|_, cx| GitStore::rescan_after_global_config_write(cx));
+        await_git_panel_entries(&panel, &mut cx).await;
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(panel.git_access, Some(Ok(GitAccess::No)));
+        });
+
+        let created_toasts = Rc::new(Cell::new(0));
+        let _toast_subscription = cx.update(|_, cx| {
+            let created_toasts = created_toasts.clone();
+            cx.observe_new::<StatusToast>(move |_, _, _| {
+                created_toasts.set(created_toasts.get() + 1);
+            })
+        });
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.add_safe_directory(window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(created_toasts.get(), 1);
     }
 }

@@ -9,6 +9,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::connection::Connection;
 use crate::remote_sql;
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{domain} has {completed} completed migrations, but only {known} are known. A newer version likely migrated this database."
+)]
+pub struct UnknownMigrationsError {
+    pub(crate) domain: String,
+    pub(crate) known: usize,
+    pub(crate) completed: usize,
+}
+
 /// Prevent infinite reset loops if migrations keep failing after wipe.
 static DID_RESET_FOR_DRIFT: AtomicBool = AtomicBool::new(false);
 

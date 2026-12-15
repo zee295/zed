@@ -20,6 +20,7 @@ log.workspace = true
 parking_lot.workspace = true
 pollster.workspace = true
 path.workspace = true
+thiserror.workspace = true
 thread_local = "1.1.4"
 uuid.workspace = true
 

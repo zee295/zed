@@ -53,6 +53,10 @@ pub struct File {
 }
 
 impl File {
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
     pub async fn create(path: impl AsRef<Path>) -> io::Result<File> {
         let path = path.as_ref().to_path_buf();
         rpc_void(
@@ -379,6 +383,14 @@ pub struct DirEntry {
 }
 
 impl DirEntry {
+    pub async fn is_dir(&self) -> io::Result<bool> {
+        let path = path_str(&self.path);
+        if rpc_call::<bool>("Fs::is_symlink", &json!({ "path": path })).await? {
+            return Ok(false);
+        }
+        rpc_call("Fs::is_dir", &json!({ "path": path })).await
+    }
+
     pub fn path(&self) -> PathBuf {
         self.path.clone()
     }

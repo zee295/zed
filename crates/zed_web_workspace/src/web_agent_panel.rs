@@ -1316,10 +1316,6 @@ impl Panel for WebAgentPanel {
         AgentSettings::get_global(cx).enabled(cx)
     }
 
-    fn is_agent_panel(&self) -> bool {
-        true
-    }
-
     fn starts_open(&self, _window: &Window, _cx: &App) -> bool {
         false
     }

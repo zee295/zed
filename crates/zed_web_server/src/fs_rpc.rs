@@ -16,6 +16,58 @@ use serde_json::{Value, json};
 
 const VIRTUAL_ROOT: &str = "/workspace";
 
+// A reconnect can reuse an RPC session, but must never inherit locks from
+// a dropped tab. Keep these handles on the socket, not on the session.
+#[derive(Default)]
+pub struct ConnectionLocks {
+    files: Mutex<HashMap<u64, fs::File>>,
+}
+
+impl ConnectionLocks {
+    pub fn dispatch(&self, rpc: &FsRpc, method: &str, params: &Value) -> Result<Value> {
+        let id = params["id"].as_u64().context("missing file lock id")?;
+        let mut files = self
+            .files
+            .lock()
+            .map_err(|_| anyhow!("file lock table poisoned"))?;
+        if method == "Fs::unlock_file" {
+            files.remove(&id);
+            return Ok(Value::Null);
+        }
+        if !files.contains_key(&id) {
+            anyhow::ensure!(files.len() < 1024, "too many open file locks");
+        }
+        let file = match files.entry(id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let path = rpc.path(params["path"].as_str().context("missing file lock path")?)?;
+                let mut options = fs::OpenOptions::new();
+                options.read(true).write(true).create(true).truncate(false);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                }
+                let file = options.open(path)?;
+                anyhow::ensure!(file.metadata()?.is_file(), "can only lock regular files");
+                entry.insert(file)
+            }
+        };
+        // The RPC loop must stay available to unlock a conflicting file.
+        // Retries reuse the original handle even if the path is replaced.
+        let result = if bool_param(params, "shared") {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        match result {
+            Ok(()) => Ok(Value::Bool(true)),
+            Err(fs::TryLockError::WouldBlock) => Ok(Value::Bool(false)),
+            Err(fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct FsRpc {
     root: Arc<PathBuf>,
@@ -61,6 +113,20 @@ impl FsRpc {
             "Fs::root" => Ok(json!(self.root.display().to_string())),
             "Fs::canonicalize" => self.canonicalize(params),
             "Fs::is_file" => self.is_file(params),
+            "Fs::is_symlink" => {
+                let requested = self.requested(params, "path");
+                let path = if self.restrict_paths && requested != VIRTUAL_ROOT {
+                    let raw = Path::new(requested);
+                    if let (Some(parent), Some(name)) = (raw.parent(), raw.file_name()) {
+                        self.path(&parent.to_string_lossy())?.join(name)
+                    } else {
+                        self.path(requested)?
+                    }
+                } else {
+                    self.path(requested)?
+                };
+                Ok(json!(fs::symlink_metadata(path)?.is_symlink()))
+            }
             "Fs::is_dir" => self.is_dir(params),
             "Fs::metadata" => self.metadata(params),
             "Fs::read_link" => self.read_link(params),
@@ -71,6 +137,7 @@ impl FsRpc {
             "Fs::git_init" => self.git_init(params),
             "Fs::git_clone" => self.git_clone(params),
             "Fs::git_config" => self.git_config(params),
+            "Fs::git_worktree_query" => self.git_worktree_query(params),
             _ => bail!("unknown filesystem method: {method}"),
         }
     }
@@ -537,8 +604,32 @@ impl FsRpc {
                 .filter_map(Value::as_str)
                 .map(ToOwned::to_owned),
         );
-        run_git(&directory, arguments.iter().map(String::as_str))?;
-        Ok(Value::Null)
+        run_git(&directory, arguments.iter().map(String::as_str)).map(Value::String)
+    }
+
+    fn git_worktree_query(&self, params: &Value) -> Result<Value> {
+        let directory = self.path(self.requested(params, "abs_work_directory"))?;
+        let args: Vec<&str> = serde::Deserialize::deserialize(&params["args"])?;
+        match args.as_slice() {
+            [
+                "--git-dir",
+                ".",
+                "config",
+                "-z",
+                "--default=",
+                "--get",
+                "core.worktree",
+            ]
+            | [
+                "rev-parse",
+                "--is-inside-work-tree",
+                "--show-prefix",
+                "--git-common-dir",
+            ]
+            | ["rev-parse", "--absolute-git-dir"]
+            | ["symbolic-ref", "--quiet", "HEAD"] => run_git(&directory, args).map(Value::String),
+            _ => bail!("unsupported worktree query"),
+        }
     }
 }
 
@@ -643,7 +734,7 @@ fn canonicalize_existing_parent(path: &Path) -> Result<PathBuf> {
     Ok(parent.canonicalize()?.join(file_name))
 }
 
-fn run_git<'a>(directory: &Path, arguments: impl IntoIterator<Item = &'a str>) -> Result<()> {
+fn run_git<'a>(directory: &Path, arguments: impl IntoIterator<Item = &'a str>) -> Result<String> {
     let output = std::process::Command::new("git")
         .args(arguments)
         .current_dir(directory)
@@ -651,12 +742,116 @@ fn run_git<'a>(directory: &Path, arguments: impl IntoIterator<Item = &'a str>) -
     if !output.status.success() {
         bail!("{}", String::from_utf8_lossy(&output.stderr));
     }
-    Ok(())
+    Ok(String::from_utf8(output.stdout)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installation_leases_are_shared_and_released_on_disconnect() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let rpc = FsRpc::new(root.path().to_path_buf(), true)?;
+        let first = ConnectionLocks::default();
+        let second = ConnectionLocks::default();
+        let cleanup = ConnectionLocks::default();
+        let lease = json!({"path": "/workspace/version.lease", "shared": true, "id": 1});
+        let exclusive = json!({"path": "/workspace/version.lease", "shared": false, "id": 1});
+        assert_eq!(first.dispatch(&rpc, "Fs::try_lock_file", &lease)?, true);
+        assert_eq!(second.dispatch(&rpc, "Fs::try_lock_file", &lease)?, true);
+        assert_eq!(
+            cleanup.dispatch(&rpc, "Fs::try_lock_file", &exclusive)?,
+            false
+        );
+        first.dispatch(&rpc, "Fs::unlock_file", &lease)?;
+        assert_eq!(
+            cleanup.dispatch(&rpc, "Fs::try_lock_file", &exclusive)?,
+            false
+        );
+        drop(second);
+        assert_eq!(
+            cleanup.dispatch(&rpc, "Fs::try_lock_file", &exclusive)?,
+            true
+        );
+        assert_eq!(first.dispatch(&rpc, "Fs::try_lock_file", &lease)?, false);
+        cleanup.dispatch(&rpc, "Fs::unlock_file", &exclusive)?;
+        assert_eq!(first.dispatch(&rpc, "Fs::try_lock_file", &lease)?, true);
+        Ok(())
+    }
+
+    #[test]
+    fn restricted_symlink_checks_do_not_follow_the_final_component() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let rpc = FsRpc::new(root.path().to_path_buf(), true)?;
+        std::os::unix::fs::symlink("missing", root.path().join("link"))?;
+        assert_eq!(
+            rpc.dispatch("Fs::is_symlink", &json!({"path":"/workspace/link"}))?,
+            true
+        );
+        assert!(
+            rpc.dispatch("Fs::is_symlink", &json!({"path":"/workspace/missing"}))
+                .is_err()
+        );
+        assert!(
+            rpc.dispatch("Fs::is_symlink", &json!({"path":"/workspace/../link"}))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_queries_return_branch_and_remote_head() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let rpc = FsRpc::new(root.path().to_path_buf(), true)?;
+        rpc.dispatch("Fs::git_init", &json!({"abs_work_directory":"/workspace"}))?;
+        run_git(
+            root.path(),
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "Initial",
+            ],
+        )?;
+        run_git(
+            root.path(),
+            ["update-ref", "refs/remotes/origin/main", "HEAD"],
+        )?;
+        run_git(
+            root.path(),
+            [
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        )?;
+        let branches = crate::git_rpc::dispatch(&rpc, "GitRepository::branches", &json!({}))?;
+        assert!(branches.as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["ref_name"] == "refs/remotes/origin/HEAD"
+                    && row["symref"] == "refs/remotes/origin/main"
+            })
+        }));
+        let query = |args: &[&str]| {
+            rpc.dispatch(
+                "Fs::git_worktree_query",
+                &json!({
+                    "abs_work_directory": "/workspace", "args": args,
+                }),
+            )
+        };
+        assert_eq!(
+            query(&["symbolic-ref", "--quiet", "HEAD"])?,
+            "refs/heads/main\n"
+        );
+        assert!(query(&["unrecognized"]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn workspace_alias_is_project_relative() -> Result<()> {

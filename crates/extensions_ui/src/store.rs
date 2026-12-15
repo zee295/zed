@@ -885,6 +885,7 @@ mod remote {
                     host: connection.host,
                     port: connection.port,
                     timeout: connection.timeout,
+                    stdio_proxy: None,
                 }),
                 request_args: response.request_args,
             })

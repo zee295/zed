@@ -2,8 +2,9 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use base64::Engine as _;
 use fs::{
-    CopyOptions, CreateOptions, FileHandle, Fs, JobEvent, JobEventReceiver, MTime, Metadata,
-    PathEvent, PathEventKind, RemoveOptions, RenameOptions, TrashId, TrashRestoreError, Watcher,
+    CopyOptions, CreateOptions, FileHandle, FileLock, FileLockKind, Fs, JobEvent, JobEventReceiver,
+    MTime, Metadata, PathEvent, PathEventKind, RemoveOptions, RenameOptions, TrashId,
+    TrashRestoreError, Watcher,
 };
 use futures::{Stream, StreamExt, channel::mpsc, io::AsyncReadExt, stream};
 use gpui::BackgroundExecutor;
@@ -14,6 +15,7 @@ use std::io;
 use std::pin::Pin;
 #[cfg(target_family = "wasm")]
 use std::sync::TryLockError;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -47,7 +49,65 @@ pub struct RemoteFs {
     tree_prefetch_roots: Arc<Mutex<HashSet<std::path::PathBuf>>>,
 }
 
+struct RemoteFileLock {
+    client: RemoteClient,
+    executor: BackgroundExecutor,
+    id: u64,
+}
+
+impl Drop for RemoteFileLock {
+    fn drop(&mut self) {
+        let client = self.client.clone();
+        let id = self.id;
+        self.executor
+            .spawn(async move {
+                if let Err(error) = client
+                    .call_void("Fs::unlock_file", &json!({"id": id}))
+                    .await
+                {
+                    log::warn!("Failed to release remote file lock: {error:#}");
+                }
+            })
+            .detach();
+    }
+}
+
 impl RemoteFs {
+    async fn acquire_file_lock(
+        &self,
+        path: &std::path::Path,
+        kind: FileLockKind,
+        wait: bool,
+    ) -> Result<Option<FileLock>> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        // Install the guard before sending so cancelling an in-flight request also unlocks it.
+        let guard = RemoteFileLock {
+            client: self.client.clone(),
+            executor: self.executor.clone(),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        };
+        let params = json!({
+            "id": guard.id,
+            "path": path_arg(path),
+            "shared": kind == FileLockKind::Shared,
+        });
+        let mut delay = Duration::from_millis(5);
+        loop {
+            if self
+                .client
+                .call::<_, bool>("Fs::try_lock_file", &params)
+                .await?
+            {
+                return Ok(Some(FileLock::new(guard)));
+            }
+            if !wait {
+                return Ok(None);
+            }
+            self.executor.timer(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(250));
+        }
+    }
+
     pub fn new(client: RemoteClient, executor: BackgroundExecutor) -> Self {
         let subscriptions: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Vec<PathEvent>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -414,6 +474,20 @@ impl Fs for RemoteFs {
             .await
     }
 
+    async fn lock_file(&self, path: &std::path::Path, kind: FileLockKind) -> Result<FileLock> {
+        self.acquire_file_lock(path, kind, true)
+            .await?
+            .ok_or_else(|| anyhow!("Failed to acquire file lock for {}", path.display()))
+    }
+
+    async fn try_lock_file(
+        &self,
+        path: &std::path::Path,
+        kind: FileLockKind,
+    ) -> Result<Option<FileLock>> {
+        self.acquire_file_lock(path, kind, false).await
+    }
+
     async fn open_handle(&self, path: &std::path::Path) -> Result<Arc<dyn FileHandle>> {
         let path_string: String = self
             .client
@@ -523,6 +597,12 @@ impl Fs for RemoteFs {
             }
         };
         Ok(response.map(metadata_from_response))
+    }
+
+    async fn is_symlink(&self, path: &std::path::Path) -> Result<bool> {
+        self.client
+            .call("Fs::is_symlink", &json!({"path": path_arg(path)}))
+            .await
     }
 
     async fn read_link(&self, path: &std::path::Path) -> Result<std::path::PathBuf> {
@@ -771,6 +851,23 @@ impl Fs for RemoteFs {
         self.client
             .call(
                 "Fs::git_config",
+                &json!({
+                    "abs_work_directory": path_arg(abs_work_directory),
+                    "args": args,
+                }),
+            )
+            .await
+    }
+
+    async fn git_command(
+        &self,
+        _git_binary_path: &std::path::Path,
+        abs_work_directory: &std::path::Path,
+        args: Vec<String>,
+    ) -> Result<String> {
+        self.client
+            .call(
+                "Fs::git_worktree_query",
                 &json!({
                     "abs_work_directory": path_arg(abs_work_directory),
                     "args": args,

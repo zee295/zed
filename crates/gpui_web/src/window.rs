@@ -37,6 +37,7 @@ pub(crate) struct WebWindowCallbacks {
 }
 
 pub(crate) struct WebWindowMutableState {
+    background_appearance: WindowBackgroundAppearance,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) scale_factor: f32,
     pub(crate) max_texture_dimension: u32,
@@ -74,8 +75,8 @@ pub(crate) struct WebWindowInner {
     keyboard_accessory: Option<KeyboardAccessory>,
     keyboard_accessory_expanded: Cell<bool>,
     keyboard_accessory_modifiers: Cell<Modifiers>,
-    /// Set while `show_virtual_keyboard` blur/focus-cycles the hidden input.
-    /// The cycle is a keyboard-visibility hint, not a real activity change;
+    /// Set while the hidden input is refocused to show or hide the keyboard.
+    /// That is a keyboard-visibility hint, not a real activity change;
     /// letting the focus/blur listeners report it would re-enter GPUI
     /// synchronously from inside an input dispatch, and a `RefCell`
     /// double-borrow panic on wasm never unwinds, wedging the app.
@@ -157,7 +158,6 @@ impl WebWindow {
         Ok(canvas)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         _handle: AnyWindowHandle,
         _params: WindowParams,
@@ -207,6 +207,7 @@ impl WebWindow {
         };
 
         let mutable_state = WebWindowMutableState {
+            background_appearance: WindowBackgroundAppearance::Opaque,
             bounds: initial_bounds,
             scale_factor: dpr,
             max_texture_dimension,
@@ -1119,9 +1120,10 @@ impl PlatformWindow for WebWindow {
         style
             .set_property("width", &format!("{}px", f32::from(size.width)))
             .ok();
-        style
-            .set_property("height", &format!("{}px", f32::from(size.height)))
-            .ok();
+        self.inner
+            .viewport
+            .borrow_mut()
+            .set_canvas_height(&self.inner.canvas, &format!("{}px", f32::from(size.height)));
     }
 
     fn scale_factor(&self) -> f32 {
@@ -1169,7 +1171,7 @@ impl PlatformWindow for WebWindow {
             return;
         }
         self.inner.hide_keyboard_accessory();
-        self.inner.ime_mirror.set_virtual_keyboard_enabled(false);
+        self.inner.set_virtual_keyboard_enabled(false);
         // Restart the browser input session without a software keyboard, but
         // keep receiving hardware keys that can move the caret back into an
         // editable region. GPUI focus, not this DOM element, owns their target.
@@ -1271,7 +1273,7 @@ impl PlatformWindow for WebWindow {
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
-        WindowBackgroundAppearance::Opaque
+        self.inner.state.borrow().background_appearance
     }
 
     fn set_title(&mut self, title: &str) {
@@ -1281,7 +1283,13 @@ impl PlatformWindow for WebWindow {
         }
     }
 
-    fn set_background_appearance(&self, _background: WindowBackgroundAppearance) {}
+    fn set_background_appearance(&self, background: WindowBackgroundAppearance) {
+        self.inner.state.borrow_mut().background_appearance = background;
+        self.inner
+            .renderer
+            .borrow_mut()
+            .update_transparency(background != WindowBackgroundAppearance::Opaque);
+    }
 
     fn minimize(&self) {
         log::warn!("WebWindow::minimize is not supported in the browser");

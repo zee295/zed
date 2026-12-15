@@ -358,6 +358,22 @@ fn script(state: &mut SqlState, params: &Value) -> Result<Value> {
     }))
 }
 
+// Match sqlez's downgrade check before considering migration drift. A newer
+// non-additive schema must not trigger the web client's drift reset.
+fn is_additive_migration(migration: &str) -> bool {
+    migration.split(';').all(|statement| {
+        let mut words = statement.split_whitespace().map(str::to_ascii_uppercase);
+        match words.next().as_deref() {
+            None => true,
+            Some("CREATE") => matches!(words.next().as_deref(), Some("TABLE" | "INDEX")),
+            Some("ALTER") => {
+                words.next().as_deref() == Some("TABLE") && words.nth(1).as_deref() == Some("ADD")
+            }
+            _ => false,
+        }
+    })
+}
+
 fn migrate(state: &mut SqlState, params: &Value) -> Result<Value> {
     let domain = params
         .get("domain")
@@ -403,6 +419,12 @@ fn migrate(state: &mut SqlState, params: &Value) -> Result<Value> {
                 })?
                 .collect::<rusqlite::Result<HashMap<_, _>>>()?
         };
+        if completed
+            .iter()
+            .any(|(&step, sql)| step >= migrations.len() as u64 && !is_additive_migration(sql))
+        {
+            return Ok(json!({"status": "newer", "completed": completed.len()}));
+        }
         let drift = migrations
             .iter()
             .enumerate()
@@ -433,7 +455,7 @@ fn migrate(state: &mut SqlState, params: &Value) -> Result<Value> {
     })();
 
     match migration_result {
-        Ok(result) if result["status"] == "drift" => {
+        Ok(result) if result["status"] != "ok" => {
             state
                 .connection
                 .execute_batch(&format!("ROLLBACK TO {SAVEPOINT}; RELEASE {SAVEPOINT}"))?;
@@ -780,6 +802,35 @@ mod tests {
             }),
         )?;
         assert_eq!(repeated["status"], "drift");
+        Ok(())
+    }
+
+    #[test]
+    fn downgrade_preserves_newer_database_and_allows_additive_changes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let sql = SqlRpc::new(root.path())?;
+        let create = "CREATE TABLE records(id INTEGER PRIMARY KEY)";
+        let add = "ALTER TABLE records ADD COLUMN title TEXT";
+        let rename = "ALTER TABLE records RENAME COLUMN title TO name";
+        let migrate = |steps: &[&str]| {
+            sql.dispatch(
+                "Sql::migrate",
+                &json!({"domain": "Test", "migrations": steps}),
+            )
+        };
+        migrate(&[create, add])?;
+        assert_eq!(migrate(&[create])?["status"], "ok");
+        migrate(&[create, add, rename])?;
+        sql.dispatch(
+            "Sql::query",
+            &json!({"sql":"INSERT INTO records VALUES (1, 'saved')"}),
+        )?;
+        assert_eq!(
+            migrate(&[create])?,
+            json!({"status":"newer", "completed":3})
+        );
+        let result = sql.dispatch("Sql::query", &json!({"sql":"SELECT name FROM records"}))?;
+        assert_eq!(result["rows"], json!([["saved"]]));
         Ok(())
     }
 

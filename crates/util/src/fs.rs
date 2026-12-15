@@ -1,5 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
 use crate::ResultExt;
-use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
 #[cfg(not(target_family = "wasm"))]
@@ -39,34 +39,6 @@ where
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub async fn collect_matching<F>(dir: &Path, predicate: F) -> Vec<PathBuf>
-where
-    F: Fn(&Path) -> bool,
-{
-    let mut matching = vec![];
-
-    if let Some(mut entries) = fs::read_dir(dir).await.log_err() {
-        while let Some(entry) = entries.next().await {
-            if let Some(entry) = entry.log_err()
-                && predicate(entry.path().as_path())
-            {
-                matching.push(entry.path());
-            }
-        }
-    }
-
-    matching
-}
-
-#[cfg(target_family = "wasm")]
-pub async fn collect_matching<F>(_dir: &Path, _predicate: F) -> Vec<PathBuf>
-where
-    F: Fn(&Path) -> bool,
-{
-    Vec::new()
-}
-
-#[cfg(not(target_family = "wasm"))]
 pub async fn find_file_name_in_dir<F>(dir: &Path, predicate: F) -> Option<PathBuf>
 where
     F: Fn(&str) -> bool,
@@ -96,37 +68,6 @@ where
     F: Fn(&str) -> bool,
 {
     None
-}
-
-#[cfg(not(target_family = "wasm"))]
-pub async fn move_folder_files_to_folder<P: AsRef<Path>>(
-    source_path: P,
-    target_path: P,
-) -> Result<()> {
-    if !target_path.as_ref().is_dir() {
-        bail!("Folder not found or is not a directory");
-    }
-
-    let mut entries = fs::read_dir(source_path.as_ref()).await?;
-    while let Some(entry) = entries.next().await {
-        let entry = entry?;
-        let old_path = entry.path();
-        let new_path = target_path.as_ref().join(entry.file_name());
-
-        fs::rename(&old_path, &new_path).await?;
-    }
-
-    fs::remove_dir(source_path).await?;
-
-    Ok(())
-}
-
-#[cfg(target_family = "wasm")]
-pub async fn move_folder_files_to_folder<P: AsRef<Path>>(
-    _source_path: P,
-    _target_path: P,
-) -> Result<()> {
-    bail!("filesystem operations are not supported in the browser")
 }
 
 #[cfg(unix)]

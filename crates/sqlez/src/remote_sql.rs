@@ -589,6 +589,25 @@ struct MigrationResult {
     status: String,
     #[serde(default)]
     changes: Vec<MigrationDrift>,
+    completed: Option<usize>,
+}
+
+impl MigrationResult {
+    fn into_changes(self, domain: &str, known: usize) -> Result<Vec<MigrationDrift>> {
+        match self.status.as_str() {
+            "ok" => Ok(Vec::new()),
+            "drift" => Ok(self.changes),
+            "newer" => Err(crate::migrations::UnknownMigrationsError {
+                domain: domain.to_owned(),
+                known,
+                completed: self
+                    .completed
+                    .context("missing completed migration count")?,
+            }
+            .into()),
+            status => bail!("unknown migration result status: {status}"),
+        }
+    }
 }
 
 /// Validate and apply one migration domain on the SQLite host.
@@ -607,11 +626,7 @@ pub fn migrate_domain(
     });
     let result: MigrationResult =
         serde_json::from_value(http_sql(&body)?).context("parse migration result")?;
-    match result.status.as_str() {
-        "ok" => Ok(Vec::new()),
-        "drift" => Ok(result.changes),
-        status => bail!("unknown migration result status: {status}"),
-    }
+    result.into_changes(domain, migrations.len())
 }
 
 #[cfg(target_family = "wasm")]
@@ -632,11 +647,7 @@ pub async fn migrate_domain_async(
         .await?,
     )
     .context("parse asynchronous migration result")?;
-    match result.status.as_str() {
-        "ok" => Ok(Vec::new()),
-        "drift" => Ok(result.changes),
-        status => bail!("unknown migration result status: {status}"),
-    }
+    result.into_changes(domain, migrations.len())
 }
 
 /// Wipe server-side SQLite and reopen empty (migration history drift recovery).

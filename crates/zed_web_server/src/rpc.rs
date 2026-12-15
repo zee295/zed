@@ -27,7 +27,7 @@ use tokio::{
 
 use crate::{
     AppState,
-    fs_rpc::{FsRpc, is_server_owned_workspace_path},
+    fs_rpc::{ConnectionLocks, FsRpc, is_server_owned_workspace_path},
 };
 
 #[derive(Default)]
@@ -303,6 +303,7 @@ pub async fn serve(socket: WebSocket, state: AppState) {
     });
     let mut shutdown = state.shutdown.subscribe();
     let mut bound_session: Option<(String, Arc<Mutex<RpcSession>>, u64)> = None;
+    let file_locks = Arc::new(ConnectionLocks::default());
     tracing::info!("rpc client connected");
 
     loop {
@@ -425,7 +426,7 @@ pub async fn serve(socket: WebSocket, state: AppState) {
                 }
                 (session.fs.clone(), session.sql.clone())
             };
-            let result = dispatch(fs, sql, method.clone(), params).await;
+            let result = dispatch(fs, sql, file_locks.clone(), method.clone(), params).await;
             let succeeded = result.is_ok();
             let response = match result {
                 Ok(result) => json!({"id": request_id, "result": result, "error": null}),
@@ -728,9 +729,14 @@ fn canonical_workspace_paths(fs: &FsRpc, params: &Value) -> Result<Vec<String>> 
 async fn dispatch(
     fs_rpc: Arc<FsRpc>,
     sql: Arc<crate::sql_rpc::SqlRpc>,
+    file_locks: Arc<ConnectionLocks>,
     method: String,
     params: Value,
 ) -> Result<Value> {
+    if matches!(method.as_str(), "Fs::try_lock_file" | "Fs::unlock_file") {
+        return tokio::task::spawn_blocking(move || file_locks.dispatch(&fs_rpc, &method, &params))
+            .await?;
+    }
     if FsRpc::handles(&method) {
         return tokio::task::spawn_blocking(move || fs_rpc.dispatch(&method, &params)).await?;
     }

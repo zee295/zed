@@ -196,9 +196,7 @@ fn normalize_hyperlink_match(
                 }
             }
             // Fallback: strip file:// prefix if URL parsing fails
-            let path = maybe_url_or_path
-                .strip_prefix("file://")
-                .unwrap_or(&maybe_url_or_path);
+            let path = maybe_url_or_path.trim_prefix("file://");
             HyperlinkMatch {
                 text: path.to_string(),
                 is_url: false,
@@ -1618,7 +1616,7 @@ mod tests {
         fn process_input(term: &mut Term<VoidListener>, c: char) {
             match c {
                 '\t' => term.put_tab(1),
-                c @ _ => term.input(c),
+                c => term.input(c),
             }
         }
 
@@ -1928,7 +1926,7 @@ mod tests {
 
                 match cell.c {
                     '\t' => result.push(' '),
-                    c @ _ => result.push(c),
+                    c => result.push(c),
                 }
             }
 

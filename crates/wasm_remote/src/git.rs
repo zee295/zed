@@ -68,6 +68,7 @@ struct RemoteResponse {
 struct BranchResponse {
     is_head: bool,
     ref_name: String,
+    symref: Option<String>,
     upstream: Option<UpstreamResponse>,
     commit: Option<CommitResponse>,
 }
@@ -391,7 +392,15 @@ impl GitRepository for RemoteGitRepository {
                     &json!({ "repo_path": repo_path.to_string_lossy() }),
                 )
                 .await?;
+            let symrefs = branches
+                .iter()
+                .filter_map(|branch| {
+                    let target = branch.symref.as_deref()?;
+                    (!target.is_empty()).then_some((branch.ref_name.as_str(), target))
+                })
+                .collect();
             Ok(BranchesScanResult {
+                remote_default_branch: git::repository::remote_head_branch(&symrefs, true),
                 branches: branches
                     .into_iter()
                     .map(|branch| Branch {

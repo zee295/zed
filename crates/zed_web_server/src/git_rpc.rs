@@ -325,7 +325,7 @@ fn diff_stat(fs: &FsRpc, params: &Value) -> Result<Value> {
 }
 
 fn branches(fs: &FsRpc, params: &Value) -> Result<Value> {
-    let fields = "%(HEAD)%00%(objectname)%00%(parent)%00%(refname)%00%(upstream)%00%(upstream:track)%00%(committerdate:unix)%00%(authorname)%00%(contents:subject)";
+    let fields = "%(HEAD)%00%(objectname)%00%(parent)%00%(refname)%00%(upstream)%00%(upstream:track)%00%(committerdate:unix)%00%(authorname)%00%(contents:subject)%00%(symref)";
     let output = git_text(
         fs,
         params,
@@ -341,7 +341,7 @@ fn branches(fs: &FsRpc, params: &Value) -> Result<Value> {
         .lines()
         .filter_map(|line| {
             let fields = line.split('\0').collect::<Vec<_>>();
-            if fields.len() != 9 {
+            if fields.len() != 10 {
                 return None;
             }
             let upstream = (!fields[4].is_empty()).then(|| {
@@ -355,6 +355,7 @@ fn branches(fs: &FsRpc, params: &Value) -> Result<Value> {
             Some(json!({
                 "is_head": fields[0] == "*",
                 "ref_name": fields[3],
+                "symref": fields[9],
                 "upstream": upstream,
                 "commit": {
                     "sha": fields[1],
